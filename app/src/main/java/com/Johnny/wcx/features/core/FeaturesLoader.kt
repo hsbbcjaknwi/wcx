@@ -27,7 +27,12 @@ object FeaturesLoader {
 
     fun loadFeatures() {
         val allFeatures = FeaturesProvider.ALL_HOOK_ITEMS
-        val allDexItems = allFeatures.filterIsInstance<IResolveDex>()
+        val targetFeatures = if (TargetProcesses.isInMain) {
+            allFeatures
+        } else {
+            allFeatures.filter { it.isTargetedForCurrentProcess() }
+        }
+        val allDexItems = targetFeatures.filterIsInstance<IResolveDex>()
 
         val outdatedItems = DexCacheManager.getOutdatedItems(allDexItems)
         val validItems = allDexItems - outdatedItems.toSet()
@@ -44,7 +49,7 @@ object FeaturesLoader {
             handleBrokenItems(allBrokenItems)
 
         val elapsed = measureTime {
-            allFeatures.forEach { feature ->
+            targetFeatures.forEach { feature ->
                 val isBroken = feature is IResolveDex && allBrokenItems.contains(feature)
 
                 // 当前微信版本已不支持的功能（微信把这部分实现删掉了）：完全不启动，

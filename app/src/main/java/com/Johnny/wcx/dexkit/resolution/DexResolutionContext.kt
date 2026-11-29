@@ -52,6 +52,10 @@ fun IResolveDex.resolveAllDex(
     dexKit: DexKitBridge,
     host: DexHostMetadata = DexHostMetadata.currentAndroidHost(),
 ) = DexResolutionContext.withResolutionContext(dexKit, host) {
-    (this as BaseFeature).resolveInlineDex(dexKit)
-    resolveDex(dexKit)
+    try {
+        (this as BaseFeature).resolveInlineDex(dexKit)
+        resolveDex(dexKit)
+    } finally {
+        dexDelegates.forEach { it.clearResolutionCache() }
+    }
 }

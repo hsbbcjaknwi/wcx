@@ -34,7 +34,7 @@ import com.Johnny.wcx.features.core.BaseFeature
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.copyToClipboard
 import com.Johnny.wcx.utils.android.showToast
-import com.Johnny.wcx.utils.reflection.DexKit
+import com.Johnny.wcx.utils.reflection.withDexKitSuspending
 import com.Johnny.wcx.utils.restartHost
 import com.Johnny.wcx.utils.unreachable
 import kotlinx.coroutines.CoroutineScope
@@ -152,22 +152,24 @@ fun DexResolver(
                     for (p in progressChannel) updateProgress(p)
                 }
 
-                // parallel scan — same flow/buffer/async structure
-                val results = outdatedItems.asFlow()
-                    .map { item ->
-                        async(Dispatchers.IO) {
-                            dexScanSemaphore.withPermit {
-                                scanItem(
-                                    item,
-                                    DexKit,
-                                    progressChannel
-                                )
+                // parallel scan — hold a single DexKit lease for the scan, then release so native memory is freed
+                val results = withDexKitSuspending { dexKit ->
+                    outdatedItems.asFlow()
+                        .map { item ->
+                            async(Dispatchers.IO) {
+                                dexScanSemaphore.withPermit {
+                                    scanItem(
+                                        item,
+                                        dexKit,
+                                        progressChannel
+                                    )
+                                }
                             }
                         }
-                    }
-                    .buffer(8)
-                    .map { it.await() }
-                    .toList()
+                        .buffer(8)
+                        .map { it.await() }
+                        .toList()
+                }
 
                 progressChannel.close()
 

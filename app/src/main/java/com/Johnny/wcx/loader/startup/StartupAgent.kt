@@ -32,6 +32,14 @@ object StartupAgent {
         if (initialized) return
         initialized = true
 
+        val processName = runCatching { Application.getProcessName() }.getOrNull()
+            ?: application.packageName
+        if (!UnifiedEntryPoint.isTargetWeChatProcess(processName)) {
+            WeLogger.d(TAG, "skipping irrelevant WeChat process: $processName")
+            return
+        }
+        val isMainProcess = !processName.contains(':')
+
         val realClassLoader = application.baseContext.classLoader
         HybridClassLoader.hostClassLoader = realClassLoader
         ReflectionClassLoader.value = realClassLoader
@@ -42,14 +50,16 @@ object StartupAgent {
         checkWriteXorExecuteForModulePath(modulePath)
 
         HostInfo.init(application)
-        NativeLoader.init(application)
+        NativeLoader.init(application, loadWekitNative = isMainProcess)
         // FIXME: some people have hiding on, which causes false positives in signature verifier
 //        SignatureVerifier.verify(application)
         WeLauncher.init(application)
 
-        runCatching {
-            application.dataDir.toPath().resolve("app_qqprotect").deleteRecursively()
-        }.onFailure { WeLogger.e(TAG, "failed to delete app_qqprotect", it) }
+        if (isMainProcess) {
+            runCatching {
+                application.dataDir.toPath().resolve("app_qqprotect").deleteRecursively()
+            }.onFailure { WeLogger.e(TAG, "failed to delete app_qqprotect", it) }
+        }
     }
 
     private fun checkWriteXorExecuteForModulePath(modulePath: String) {

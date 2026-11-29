@@ -46,20 +46,20 @@ android {
         targetSdk = libs.versions.targetSdk.get().toInt()
         // 版本号单一数据源：CI（.github/workflows/ci.yml）直接读取此处，
         // 发版时只需在此递增 versionCode / versionName
-        versionCode = 348
-        versionName = "v348"
+        versionCode = 349
+        versionName = "v349"
 
         buildConfigField("String", "COMMIT_HASH", "\"${gitHash}\"")
         buildConfigField("String", "TAG", "\"WCX\"")
         buildConfigField("long", "BUILD_TIMESTAMP", "${System.currentTimeMillis()}L")
-        buildConfigField("boolean", "BEAUTIFY_ENABLED", "true")
+        buildConfigField("boolean", "BEAUTIFY_ENABLED", "false")
     }
 
     splits {
         abi {
             reset()
             isEnable = true
-            include("arm64-v8a", "armeabi-v7a")
+            include("arm64-v8a")
             isUniversalApk = false
         }
     }
@@ -173,8 +173,7 @@ android {
         )
         resources.merges += listOf(
             "META-INF/io.netty.versions.properties",
-            "META-INF/xposed/*",
-            "org/mozilla/javascript/**"
+            "META-INF/xposed/*"
         )
     }
 
@@ -322,25 +321,9 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.serialization.protobuf)
     implementation(libs.mmkv)
-    // Hchat 脚本子系统依赖（迁移）
-    // Hchat 设置浮层渲染依赖 lifecycle-viewmodel-compose（LocalViewModelStoreOwner），
-    // 缺了会 NoClassDefFoundError 导致脚本页打不开（上游 build.gradle 里有这两项）
+    // Compose / miuix 必需运行时依赖（已移除 Hchat 脚本子系统的重型逆向库）
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
     implementation("androidx.savedstate:savedstate:1.2.1")
-    implementation("io.github.billywei01:fastkv:3.0.1")
-    implementation("com.google.flatbuffers:flatbuffers-java:23.5.26")
-    implementation("dev.rikka.ndk.thirdparty:cxx:1.2.0")
-    // 内置 ARSCLib：JitPack 在该构件上经常 30s+ 才响应，CI 里会直接判成 Could not find。
-    // 该库无传递依赖（POM 只有自身坐标），内置后构建可复现。升级时手动替换 jar 即可。
-    implementation(files("libs/ARSCLib-V1.3.8.jar"))
-    implementation("io.github.skylot:jadx-dex-input:1.5.5") {
-        exclude(group = "com.google.guava", module = "guava")
-    }
-    implementation("com.google.guava:guava:33.5.0-android")
-    implementation("com.android.tools.smali:smali-baksmali:3.0.9")
-    implementation("com.highcapable.kavaref:kavaref-core:1.1.0")
-    implementation("com.jakewharton.android.repackaged:dalvik-dx:16.0.1")
-    implementation("com.alibaba.fastjson2:fastjson2:2.0.61.android8")
     implementation("androidx.navigationevent:navigationevent:1.1.2")
     implementation("androidx.navigationevent:navigationevent-compose:1.1.2")
     implementation("org.jetbrains.kotlinx:kotlinx-collections-immutable:0.5.1")

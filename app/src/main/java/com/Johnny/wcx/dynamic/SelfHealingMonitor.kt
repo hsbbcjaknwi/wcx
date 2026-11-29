@@ -40,11 +40,13 @@ object SelfHealingMonitor {
     private const val MAX_SCAN_NODES = 400
     private const val BLANK_PAGE_THRESHOLD_MS = 10_000L
     private const val MAX_RETRY_COUNT = 3
+    private const val HEALTHY_CHECKS_TO_STOP = 2
 
     // 状态
     private val mainHandler = Handler(Looper.getMainLooper())
     private val monitorRunning = AtomicBoolean(false)
     private var lastActivityRef = WeakReference<Activity>(null)
+    private var consecutiveHealthyChecks = 0
 
     // 页面加载时间戳
     private val pageLoadTimes = mutableMapOf<String, Long>()
@@ -87,27 +89,35 @@ object SelfHealingMonitor {
 
     private val pollRunnable = object : Runnable {
         override fun run() {
+            var shouldContinue = true
             try {
-                checkAndHeal()
+                shouldContinue = checkAndHeal()
             } catch (e: Throwable) {
                 WeLogger.e(TAG, "polling error", e)
             } finally {
-                mainHandler.postDelayed(this, POLL_INTERVAL_MS)
+                if (shouldContinue) {
+                    mainHandler.postDelayed(this, POLL_INTERVAL_MS)
+                } else {
+                    monitorRunning.set(false)
+                    WeLogger.d(TAG, "LauncherUI healthy, stopping periodic polling")
+                }
             }
         }
     }
 
     private fun startPolling() {
         if (monitorRunning.getAndSet(true)) return
-        mainHandler.post(pollRunnable)
+        consecutiveHealthyChecks = 0
+        mainHandler.postDelayed(pollRunnable, 5_000L)
         WeLogger.d(TAG, "polling started")
     }
 
     /**
      * 核心检测与修复逻辑。
+     * @return 是否需要继续轮询
      */
-    private fun checkAndHeal() {
-        val launcher = findLauncherUI() ?: return
+    private fun checkAndHeal(): Boolean {
+        val launcher = findLauncherUI() ?: return true
 
         // 记录当前页面
         lastActivityRef = WeakReference(launcher)
@@ -117,6 +127,7 @@ object SelfHealingMonitor {
 
         // 检查页面是否空白
         if (isPageBlank(launcher)) {
+            consecutiveHealthyChecks = 0
             val loadTime = pageLoadTimes.getOrPut(pageKey) { now }
             val elapsed = now - loadTime
 
@@ -124,18 +135,16 @@ object SelfHealingMonitor {
                 WeLogger.w(TAG, "blank page detected for ${elapsed}ms, attempting heal")
                 healBlankPage(launcher, pageKey)
             }
+            return true
         } else {
             // 页面正常，记录时间
             if (!pageLoadTimes.containsKey(pageKey)) {
                 pageLoadTimes[pageKey] = now
                 WeLogger.d(TAG, "page loaded normally")
             }
+            consecutiveHealthyChecks++
+            return consecutiveHealthyChecks < HEALTHY_CHECKS_TO_STOP
         }
-
-        // 原来这里还有 checkTabs()：它依赖 findBottomBar() 的返回值判断「底部 Tab 少于 4 个」，
-        // 而 findBottomBar() 的筛选条件本身就要求 childCount in 4..5 → 判定恒为 false，
-        // 属于每轮白跑一次「无上限 BFS 整个 decorView + 每个节点做一次 javaClass.name.lowercase()」
-        // 的死逻辑，已整段移除。
     }
 
     /**

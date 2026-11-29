@@ -1,5 +1,6 @@
 ﻿package com.Johnny.wcx.utils.reflection
 
+import com.Johnny.wcx.loader.utils.NativeLoader
 import com.Johnny.wcx.utils.HostInfo
 import com.Johnny.wcx.utils.WeLogger
 import kotlinx.coroutines.CoroutineScope
@@ -22,7 +23,7 @@ inline val MethodData.asConstructor get() = getConstructorInstance(ClassLoaders.
 private object DexKitHolder {
 
     private const val TAG = "DexKitHolder"
-    private val IDLE_TIMEOUT = 30.seconds
+    private val IDLE_TIMEOUT = 15.seconds
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
@@ -32,10 +33,20 @@ private object DexKitHolder {
     private var idleCloseJob: Job? = null
     private var idleCloseGeneration = 0L
 
-    /** Direct bridge access without lease accounting. */
+    private fun createBridgeLocked(): DexKitBridge {
+        NativeLoader.ensureDexKitLoaded()
+        return DexKitBridge.create(HostInfo.appInfo.sourceDir).also { bridge = it }
+    }
+
+    /** Direct bridge access without lease accounting; always schedules idle close when unleased. */
     fun peek(): DexKitBridge = synchronized(lock) {
         cancelIdleCloseLocked()
-        bridge ?: DexKitBridge.create(HostInfo.appInfo.sourceDir).also { bridge = it }
+        val current = bridge
+        val active = if (current?.isValid == true) current else createBridgeLocked()
+        if (activeLeaseCount == 0) {
+            scheduleIdleCloseLocked()
+        }
+        active
     }
 
     fun acquire(): DexKitBridge = synchronized(lock) {
@@ -45,7 +56,7 @@ private object DexKitHolder {
         val acquired = if (current?.isValid == true) {
             current
         } else {
-            DexKitBridge.create(HostInfo.appInfo.sourceDir).also { bridge = it }
+            createBridgeLocked()
         }
 
         activeLeaseCount++

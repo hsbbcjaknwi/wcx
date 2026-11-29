@@ -21,6 +21,11 @@ object UnifiedEntryPoint {
         initialClassLoader: ClassLoader,
         modulePath: String
     ) {
+        val processName = runCatching { Application.getProcessName() }.getOrNull()
+        if (processName != null && !isTargetWeChatProcess(processName)) {
+            return
+        }
+
         val self = ClassLoaders.MODULE
         val selfParent = self.parent
         HybridClassLoader.moduleParentClassLoader = selfParent
@@ -48,5 +53,12 @@ object UnifiedEntryPoint {
                         }.onFailure { WeLogger.e(TAG, "StartupAgent failed", it) }
                     }
             }
+    }
+
+    internal fun isTargetWeChatProcess(processName: String): Boolean {
+        val colon = processName.indexOf(':')
+        if (colon < 0) return true
+        val tail = processName.substring(colon + 1)
+        return tail == "push" || tail.startsWith("appbrand")
     }
 }

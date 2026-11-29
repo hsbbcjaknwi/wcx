@@ -20,6 +20,8 @@ abstract class SwitchFeature : BaseFeature() {
     protected open val shouldLoadInCurrentProcess: Boolean
         get() = TargetProcesses.isInMain
 
+    override fun isTargetedForCurrentProcess(): Boolean = shouldLoadInCurrentProcess
+
     /** Whether the feature should be active at startup, given the cached preference. */
     protected open val shouldEnableOnStartup: Boolean
         get() = _isEnabled

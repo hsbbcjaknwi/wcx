@@ -35,6 +35,9 @@ sealed interface BaseDexDelegate {
 
     /** 执行内联查找（如果是内联声明的话） */
     fun findInline(dexKit: DexKitBridge): Boolean = true
+
+    /** 扫描结束后释放对 DexKit ClassData/MethodData 的引用，避免阻止原生内存回收。 */
+    fun clearResolutionCache() {}
 }
 
 // ---------------------------------------------------------------------------
@@ -104,6 +107,10 @@ class DexClassDelegate internal constructor(
 
     override fun getDescriptorString(): String? = descriptorString
     override fun loadDescriptor(value: String) = setDescriptor(value)
+    override fun clearResolutionCache() {
+        cachedData = null
+        candidates = emptyList()
+    }
 
     /**
      * 查找 Dex 类。结果直接写入委托自身。
@@ -206,6 +213,9 @@ class DexFieldDelegate internal constructor(
 
     override fun getDescriptorString(): String? = descriptorString
     override fun loadDescriptor(value: String) = setDescriptor(value)
+    override fun clearResolutionCache() {
+        cachedData = null
+    }
 
     fun find(
         dexKit: DexKitBridge,
@@ -301,12 +311,13 @@ class DexMethodDelegate internal constructor(
     internal var candidates: List<MethodData> = emptyList()
         private set
 
+    private var candidateDescriptors: List<DexMethodDescriptor> = emptyList()
+
     /** 全部候选转成可反射 hook 的 java Method；解析失败的候选自动丢弃。 */
     fun candidateMethods(): List<Method> = runCatching {
-        candidates.mapNotNull { cd ->
+        candidateDescriptors.mapNotNull { desc ->
             runCatching {
-                DexMethodDescriptor(cd.className, cd.methodName, cd.methodSign)
-                    .getMethodInstance(ClassLoaders.HOST)
+                desc.getMethodInstance(ClassLoaders.HOST)
             }.getOrNull()
         }
     }.getOrDefault(emptyList())
@@ -358,6 +369,11 @@ class DexMethodDelegate internal constructor(
         cachedData = null
     }
 
+    override fun clearResolutionCache() {
+        cachedData = null
+        candidates = emptyList()
+    }
+
     /**
      * 查找 Dex 方法。结果直接写入委托自身。
      */
@@ -377,6 +393,7 @@ class DexMethodDelegate internal constructor(
         }
 
         candidates = results
+        candidateDescriptors = results.map { DexMethodDescriptor(it.className, it.methodName, it.methodSign) }
 
         if (results.isEmpty()) {
             if (!allowFailure) {
@@ -461,6 +478,10 @@ class DexConstructorDelegate internal constructor(
     override fun loadDescriptor(value: String) {
         descriptor = DexMethodDescriptor(value)
         cachedConstructor = null
+        cachedData = null
+    }
+
+    override fun clearResolutionCache() {
         cachedData = null
     }
 

@@ -14,6 +14,7 @@ import com.Johnny.wcx.loader.startup.StartupInfo
 import com.Johnny.wcx.utils.WeLogger
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 class InjectionHandle constructor(
@@ -55,10 +56,23 @@ object ResourcesInjector {
         false
     }
 
+    private fun sha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(8192)
+        file.inputStream().use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
     fun injectApk(resources: Resources, apk: File, expectedSha256: String? = null): InjectionHandle {
         val canonical = apk.canonicalFile
         require(canonical.isFile && canonical.canRead()) { "APK is not readable: $canonical" }
-        val sha256 = expectedSha256 ?: com.Johnny.wcx.extensions.PackFs.sha256(canonical)
+        val sha256 = expectedSha256 ?: sha256(canonical)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return injectResLt30Handle(resources, canonical, sha256)
         }

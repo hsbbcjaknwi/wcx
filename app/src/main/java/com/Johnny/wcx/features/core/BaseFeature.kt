@@ -80,6 +80,10 @@ abstract class BaseFeature {
     /** WeKit 兼容: 功能稳定标识 (FeaturesLoader 注入, 本模块保留以兼容连带代码)。 */
     var technicalId: String = ""
 
+    /** Whether this feature is relevant to the current host process (default: main process only). */
+    open fun isTargetedForCurrentProcess(): Boolean =
+        com.Johnny.wcx.utils.TargetProcesses.isInMain
+
     open fun startup() {
         error("You shouldn't inherit BaseFeature")
     }

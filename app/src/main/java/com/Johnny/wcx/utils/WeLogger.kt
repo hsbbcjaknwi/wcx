@@ -27,12 +27,12 @@ object WeLogger {
     private const val CHUNK_SIZE = 4000
     // A single verbose packet/database dump must not enqueue hundreds of thousands of chars.
     private const val MAX_CHUNKS = 16
-    private const val MAX_LOG_FILE_BYTES = 4L * 1024 * 1024
-    private const val MAX_RECORD_CHARS = 32_000
-    private const val MAX_TOTAL_LOG_BYTES = 24L * 1024 * 1024
-    private const val MAX_LOG_AGE_DAYS = 3L
-    private const val QUEUE_CAPACITY = 2048
-    private const val RESERVED_IMPORTANT_CAPACITY = 128
+    private const val MAX_LOG_FILE_BYTES = 2L * 1024 * 1024
+    private const val MAX_RECORD_CHARS = 16_000
+    private const val MAX_TOTAL_LOG_BYTES = 8L * 1024 * 1024
+    private const val MAX_LOG_AGE_DAYS = 2L
+    private const val QUEUE_CAPACITY = 512
+    private const val RESERVED_IMPORTANT_CAPACITY = 64
     private const val BATCH_SIZE = 64
     private const val FLUSH_TIMEOUT_MILLIS = 3000L
 

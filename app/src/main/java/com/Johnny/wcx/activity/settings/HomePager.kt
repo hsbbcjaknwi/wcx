@@ -239,7 +239,6 @@ fun HomePager(
     onToggleSinglePage: (Boolean) -> Unit = {},
     onOpenLogs: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
-    onOpenScript: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val allItems = VisibleHookItems
@@ -466,14 +465,6 @@ fun HomePager(
                     onClick = onOpenModuleHealth,
                     modifier = Modifier.weight(1f),
                 )
-                QuickTile(
-                    icon = MaterialSymbols.Outlined.Sports_esports,
-                    title = "脚本插件",
-                    subtitle = "本地插件 · 在线市场",
-                    tint = Color(0xFF00C2A8),
-                    onClick = onOpenScript,
-                    modifier = Modifier.weight(1f),
-                )
                 if (singlePageMode) {
                     QuickTile(
                         icon = MaterialSymbols.Outlined.Code,
@@ -533,8 +524,8 @@ fun HomePager(
                 HomeRow(
                     icon = MaterialSymbols.Outlined.Code,
                     title = "GitHub",
-                    subtitle = "Johnny520/wcx",
-                    onClick = { safeOpenUrl(context, "https://github.com/Johnny520/wcx") },
+                    subtitle = "hsbbcjaknwi/wcx",
+                    onClick = { safeOpenUrl(context, "https://github.com/hsbbcjaknwi/wcx") },
                 )
                 SoftDivider()
                 HomeRow(

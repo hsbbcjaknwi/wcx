@@ -124,9 +124,12 @@ object HideContactsNotifications : ApiFeature(), IResolveDex {
         }
     }
 
+    override fun isTargetedForCurrentProcess(): Boolean =
+        TargetProcesses.isInMain || TargetProcesses.currentType == TargetProcesses.PROC_PUSH
+
     /** `CoreService` — and therefore both notification paths — lives in `:push`, not in main. */
     override fun startup() {
-        if (!TargetProcesses.isInMain && TargetProcesses.currentType != TargetProcesses.PROC_PUSH)
+        if (!isTargetedForCurrentProcess())
             return
         enable()
     }

@@ -25,14 +25,22 @@ data class OpLogReqProto(
 )
 
 /**
- * `kv4` – the oplog response body. Only [ret] (the server's result code, `0` == success) is
- * modeled; the nested per-operation detail (`lv4`) is skipped on decode.
+ * `kv4` – the oplog response body.
+ * Field 1 is the outer CGI ret (`0` == success); field 2 is `lv4` (per-operation return codes).
  */
+@Serializable
+data class OpLogRetListProto(
+    @ProtoNumber(1) val count: Int = 0,
+    @ProtoNumber(2) val retList: List<Int> = emptyList(),
+)
+
 @Serializable
 data class OpLogRespProto(
     @ProtoNumber(1) val ret: Int = 0,
+    @ProtoNumber(2) val oplogRet: OpLogRetListProto? = null,
 ) {
-    val isSuccess: Boolean get() = ret == 0
+    val firstOpRet: Int? get() = oplogRet?.retList?.firstOrNull()
+    val isSuccess: Boolean get() = ret == 0 && (firstOpRet == null || firstOpRet == 0)
 
     companion object {
         fun decode(bytes: ByteArray): OpLogRespProto = WeProto.decode(bytes)
@@ -168,6 +176,7 @@ data class ClearProfileOpProto(
 object OpLog {
 
     /** oplog command ids (decompiled `xx0.*` → `super(<id>)`). */
+    const val CMD_MOD_PROFILE = 1
     const val CMD_MOD_CONTACT = 2
     const val CMD_DELETE_CONTACT = 4
     const val CMD_BLOCK_CONTACT = 8
@@ -179,6 +188,15 @@ object OpLog {
      */
     inline fun <reified T> operation(cmdId: Int, payload: T): OperationProto {
         val bytes = WeProto.encode(payload)
+        return OperationProto(cmdId, OpBufProto(length = bytes.size, buf = bytes))
+    }
+
+    /**
+     * Same as [operation], but encodes default/zero scalar fields explicitly (required by cmd 1
+     * ModProfileProto so WeChat receives cleared zero/empty fields).
+     */
+    inline fun <reified T> operationWithDefaults(cmdId: Int, payload: T): OperationProto {
+        val bytes = WeProto.encodeWithDefaults(payload)
         return OperationProto(cmdId, OpBufProto(length = bytes.size, buf = bytes))
     }
 

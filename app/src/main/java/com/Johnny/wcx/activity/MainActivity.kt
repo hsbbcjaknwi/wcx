@@ -559,8 +559,8 @@ class MainActivity : ComponentActivity() {
                     ListRow(
                         icon = GitHubIcon,
                         title = "GitHub",
-                        subtitle = "Johnny520/wcx",
-                        onClick = { onUrlClick("https://github.com/Johnny520/wcx") }
+                        subtitle = "hsbbcjaknwi/wcx",
+                        onClick = { onUrlClick("https://github.com/hsbbcjaknwi/wcx") }
                     )
                     SoftDivider()
                     ListRow(
