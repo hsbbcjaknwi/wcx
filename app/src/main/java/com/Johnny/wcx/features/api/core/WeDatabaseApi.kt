@@ -219,6 +219,36 @@ object WeDatabaseApi : ApiFeature(), IResolveDex {
             defValue
         }
 
+    fun setSelfProfileField(field: SelfProfileField, value: Any): Boolean {
+        val storageOk = runCatching {
+            configStorage.reflekt()
+                .firstMethod {
+                    parameters(Int::class, Any::class)
+                    returnType = Void.TYPE
+                }
+                .invoke(field.code, value)
+            true
+        }.getOrElse {
+            WeLogger.w(TAG, "setSelfProfileField(configStorage) failed for ${field.name}", it)
+            false
+        }
+        val dbOk = if (isReady) {
+            runCatching {
+                execStatement(
+                    "UPDATE userinfo SET value = ? WHERE id = ?",
+                    arrayOf(value.toString(), field.code)
+                )
+                true
+            }.getOrElse {
+                WeLogger.w(TAG, "setSelfProfileField(db) failed for ${field.name}", it)
+                false
+            }
+        } else {
+            false
+        }
+        return storageOk || dbOk
+    }
+
     private object SqlStatements {
         // 基础字段 - 联系人查询常用字段
         const val CONTACT_FIELDS = """

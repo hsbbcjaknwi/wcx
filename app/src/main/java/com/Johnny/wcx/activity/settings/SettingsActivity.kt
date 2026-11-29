@@ -161,7 +161,6 @@ val FEATURE_CATEGORIES = listOf(
     "系统与隐私" to MaterialSymbols.Outlined.Wand_stars,
     "音视频通话" to MaterialSymbols.Outlined.Call,
     "通知" to MaterialSymbols.Outlined.Notifications,
-    "界面美化" to MaterialSymbols.Outlined.Imagesearch_roller,
     "公众号" to MaterialSymbols.Outlined.Newspaper,
     "小程序" to MaterialSymbols.Outlined.Package_2,
     "视频号" to MaterialSymbols.Outlined.Movie,

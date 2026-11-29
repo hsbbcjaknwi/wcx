@@ -1,26 +1,22 @@
 package com.Johnny.wcx.features.items.ai
 
 import com.Johnny.wcx.ai.group.GroupDigestScheduler
-import com.Johnny.wcx.features.core.ApiFeature
 import com.Johnny.wcx.features.core.Feature
+import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.utils.HostInfo
 
 /**
- * 群总结的后台入口：只负责把调度器挂到功能生命周期上。
- *
- * 每个群的开关在 AI 页的「群组」里，不是功能列表里的总开关 —— 这个功能没有全局关闭，
- * 关掉它等于所有群的配置都失效，用户要的是逐群控制。
+ * 群总结的后台入口与首页按钮开关（默认关闭，避免在微信首页顶栏常驻悬浮按钮和 400ms 轮询）。
  */
 @Feature(
     name = "群聊总结",
-    categories = ["API"],
-    description = "按设定频率把群消息整理成摘要，结果显示在首页的群总结入口",
+    categories = ["聊天"],
+    description = "按设定频率把群消息整理成摘要，并在首页标题栏显示群总结入口（默认关闭）",
 )
-object AiGroupDigestFeature : ApiFeature() {
+object AiGroupDigestFeature : SwitchFeature() {
 
     override fun onEnable() {
         GroupDigestScheduler.onEnable()
-        // 入口跟着 Activity 生命周期走，不依赖侧边栏功能是否开启。
         GroupDigestEntry.register(HostInfo.application)
     }
 

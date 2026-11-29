@@ -105,27 +105,31 @@ data class SetNicknameProto(
 )
 
 /**
- * `ri4` – payload for the modify-profile command (cmd 1).
+ * `ModUserInfo` (`ri4`) – payload for the modify-profile command (oplog cmd 1).
  *
- * Only the fields WeChat itself writes for a profile reset are modeled; all default to their
- * "cleared" value so encoding an all-defaults instance reproduces the native clear-profile packet.
+ * Key fields:
+ * - field 1 (`flag` / `BitFlag`): `128` (`0x80`) selects personal-card fields.
+ * - field 2/3 (`userName`/`nickName`): SKBuiltinString_t wrappers.
+ * - field 10 (`sex`): `0` = unset, `1` = male, `2` = female.
+ * - field 11/12/13/27 (`province`/`city`/`signature`/`country`): empty string clears.
+ * - field 14 (`personalCard`): `1` instructs the server to apply the personal-card mutation.
  */
 @Serializable
 data class ModProfileProto(
     @ProtoNumber(1) val flag: Int = 128,
-    @ProtoNumber(2) val province: UserNameProto = UserNameProto(),
-    @ProtoNumber(3) val city: UserNameProto = UserNameProto(),
-    @ProtoNumber(4) val field4: Int = 0,
-    @ProtoNumber(5) val signature: UserNameProto = UserNameProto(),
-    @ProtoNumber(6) val field6: UserNameProto = UserNameProto(),
-    @ProtoNumber(7) val field7: Int = 0,
-    @ProtoNumber(8) val field8: Int = 0,
-    @ProtoNumber(9) val field9: String = "",
-    @ProtoNumber(10) val field10: Int = 0,
-    @ProtoNumber(11) val field11: String = "",
-    @ProtoNumber(12) val field12: String = "",
-    @ProtoNumber(13) val field13: String = "",
-    @ProtoNumber(14) val sex: Int = 0,
+    @ProtoNumber(2) val userName: UserNameProto = UserNameProto(),
+    @ProtoNumber(3) val nickName: UserNameProto = UserNameProto(),
+    @ProtoNumber(4) val bindUin: Int = 0,
+    @ProtoNumber(5) val bindEmail: UserNameProto = UserNameProto(),
+    @ProtoNumber(6) val bindMobile: UserNameProto = UserNameProto(),
+    @ProtoNumber(7) val status: Int = 0,
+    @ProtoNumber(8) val imgLen: Int = 0,
+    @ProtoNumber(9) val imgBuf: String = "",
+    @ProtoNumber(10) val sex: Int = 0,
+    @ProtoNumber(11) val province: String = "",
+    @ProtoNumber(12) val city: String = "",
+    @ProtoNumber(13) val signature: String = "",
+    @ProtoNumber(14) val personalCard: Int = 1,
     @ProtoNumber(16) val field16: Int = 0,
     @ProtoNumber(17) val field17: Int = 0,
     @ProtoNumber(19) val field19: Int = 0,
@@ -135,7 +139,7 @@ data class ModProfileProto(
     @ProtoNumber(23) val field23: Int = 0,
     @ProtoNumber(24) val field24: String = "",
     @ProtoNumber(25) val field25: Int = 0,
-    @ProtoNumber(27) val field27: String = "",
+    @ProtoNumber(27) val country: String = "",
     @ProtoNumber(28) val field28: String = "",
     @ProtoNumber(29) val field29: Int = 0,
     @ProtoNumber(30) val field30: Int = 0,
