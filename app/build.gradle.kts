@@ -321,9 +321,10 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.serialization.protobuf)
     implementation(libs.mmkv)
-    // Compose / miuix 必需运行时依赖（已移除 Hchat 脚本子系统的重型逆向库）
+    // Compose / miuix / dexkit 必需运行时依赖（已移除 Hchat 脚本子系统的重型逆向库）
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
     implementation("androidx.savedstate:savedstate:1.2.1")
+    implementation("com.google.flatbuffers:flatbuffers-java:23.5.26")
     implementation("androidx.navigationevent:navigationevent:1.1.2")
     implementation("androidx.navigationevent:navigationevent-compose:1.1.2")
     implementation("org.jetbrains.kotlinx:kotlinx-collections-immutable:0.5.1")
