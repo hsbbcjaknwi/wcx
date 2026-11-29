@@ -1,6 +1,6 @@
 name: CI
 
-# Trigger CI rebuild for v125 returnType fixes
+# Trigger CI rebuild for v349 optimized arm64-v8a release
 on:
   push:
     branches:
