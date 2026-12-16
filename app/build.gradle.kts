@@ -46,8 +46,8 @@ android {
         targetSdk = libs.versions.targetSdk.get().toInt()
         // 版本号单一数据源：CI（.github/workflows/ci.yml）直接读取此处，
         // 发版时只需在此递增 versionCode / versionName
-        versionCode = 350
-        versionName = "v350"
+        versionCode = 352
+        versionName = "v352"
 
         buildConfigField("String", "COMMIT_HASH", "\"${gitHash}\"")
         buildConfigField("String", "TAG", "\"WCX\"")
@@ -231,20 +231,6 @@ androidComponents {
             EmbedAboutLibrariesTask::getOutputDir
         )
 
-        val embedEruda = tasks.register<EmbedErudaTask>("embedEruda$variantName") {
-            group = "wekit"
-            description = "Embed eruda.min.js as a String constant for $variantName"
-
-            url.set("https://cdn.jsdelivr.net/npm/eruda@3.4.3/eruda.min.js")
-            outputDir.set(layout.buildDirectory.dir("generated/source/eruda/${variant.name}"))
-            namespace.set(libs.versions.namespace.get())
-        }
-
-        kotlinSources.addGeneratedSourceDirectory(
-            embedEruda,
-            EmbedErudaTask::getOutputDir
-        )
-
 //        val embedMonetAssets = tasks.register<EmbedMonetAssetsTask>("embedMonetAssets$variantName") {
 //            group = "wekit"
 //            description = "Embed Monet overlay templates/tables as byte-array constants for $variantName"
@@ -321,7 +307,7 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.serialization.protobuf)
     implementation(libs.mmkv)
-    // Compose / miuix / dexkit 必需运行时依赖（已移除 Hchat 脚本子系统的重型逆向库）
+    // Compose / miuix / dexkit 必需运行时依赖（已移除 Hchat/脚本/AI/Markwon/MCP/Ktor 重型依赖）
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
     implementation("androidx.savedstate:savedstate:1.2.1")
     implementation("com.google.flatbuffers:flatbuffers-java:23.5.26")
@@ -356,28 +342,12 @@ dependencies {
     compileOnly(libs.lombok)
     annotationProcessor(libs.lombok)
 
-    implementation(libs.markwon.core)
-    implementation(libs.markwon.ext.strikethrough)
-    implementation(libs.markwon.ext.tables)
-    implementation(libs.markwon.ext.tasklist)
-    implementation(libs.markwon.html)
-
-    implementation(libs.mcp.server)
-    implementation(libs.mcp.client)
-    implementation(platform(libs.ktor.bom))
-    implementation(libs.ktor.server.cio)
-    implementation(libs.ktor.server.cors)
-    implementation(libs.ktor.server.auth)
-    implementation(libs.ktor.server.sse)
-    implementation(libs.ktor.server.content.negotiation)
-    implementation(libs.ktor.client.core)
-    implementation(libs.ktor.client.cio)
-    implementation(libs.ktor.client.websockets)
-    implementation(libs.ktor.serialization.kotlinx.json)
-
     implementation(libs.osmdroid.android)
 
     compileOnly(project(":libs:common:stubs"))
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation(kotlin("test"))
 }
 
 // markwon conflict

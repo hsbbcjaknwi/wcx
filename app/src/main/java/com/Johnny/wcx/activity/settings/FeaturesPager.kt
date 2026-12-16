@@ -27,8 +27,6 @@ import com.composables.icons.materialsymbols.outlined.Arrow_back
 import com.composables.icons.materialsymbols.outlined.Close
 import com.composables.icons.materialsymbols.outlined.Search
 import com.Johnny.wcx.features.core.SwitchFeature
-import com.Johnny.wcx.features.items.easter_egg.AprilFools
-import com.Johnny.wcx.features.items.easter_egg.isAprilFools
 import com.Johnny.wcx.preferences.WePrefs
 import com.Johnny.wcx.utils.android.showToastSuspend
 import kotlinx.coroutines.CoroutineScope
@@ -97,8 +95,6 @@ internal val CATEGORY_COLORS = listOf(
 
 @Composable
 fun FeaturesPager(onOpenCategory: (String) -> Unit) {
-    val showAprilFools = remember { LocalDate.now().isAprilFools }
-
     val queryState = rememberTextFieldState()
     val query = queryState.text.toString()
     val searching = query.isNotBlank()
@@ -256,25 +252,6 @@ fun FeaturesPager(onOpenCategory: (String) -> Unit) {
                 }
             }
         } else {
-            if (showAprilFools) {
-                item {
-                    Card(
-                        modifier = Modifier
-                            .padding(top = 12.dp)
-                            .fillMaxWidth()
-                    ) {
-                        ArrowPreference(
-                            title = "🏳",
-                            summary = "投降喵投降喵",
-                            onClick = {
-                                WePrefs.putBool(AprilFools.KEY_SURRENDER, true)
-                                CoroutineScope(Dispatchers.Main).launch { showToastSuspend("重启生效") }
-                            },
-                        )
-                    }
-                }
-            }
-
             // 分类列表：一张白卡内多行 + 细分隔线（iOS 分组列表）
             item {
                 val shape = RoundedCornerShape(WxPalette.CardRadius)

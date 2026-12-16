@@ -140,8 +140,12 @@ object WeDatabaseApi : ApiFeature(), IResolveDex {
         if (now - lastInitAttemptAt < INIT_RETRY_COOLDOWN_MS) return isReady
         lastInitAttemptAt = now
 
-        // 1) DexKit 锚点（部分版本可用），失败不影响下一步
+        // 1) DexKit 锚点（部分版本可用），失败不影响下一步。
+        //    必须校验类型：8.0.80 上这个锚点会落到 MMKernel 的另一个静态无参方法，
+        //    返回的是 UI 实例（线上日志 CoreStorage(com.tencent.mm.ui.LauncherUI)），
+        //    拿它去找 SqliteDB 永远找不到，于是数据库整天都是未就绪 —— AI 读不到任何聊天记录。
         val fromAnchor = runCatching { methodGetStorage.method.invoke(null) }.getOrNull()
+            ?.takeIf { runCatching { classCoreStorage.clazz.isInstance(it) }.getOrDefault(false) }
 
         // 2) 反射兜底：MMKernel 里「静态 + 无参 + 返回 CoreStorage」的方法
         val storage = fromAnchor ?: runCatching {
@@ -539,6 +543,10 @@ object WeDatabaseApi : ApiFeature(), IResolveDex {
         // 兜底：DexKit 的 methodGetStorage（部分版本仍可用），失败不影响上面的反射路径。
         runCatching { methodGetStorage.method }.getOrNull()?.hookAfter {
             val storageObj = result ?: return@hookAfter
+            // 同上：锚点可能落到返回 UI 实例的静态方法，类型不对就丢掉。
+            if (!runCatching { classCoreStorage.clazz.isInstance(storageObj) }.getOrDefault(false)) {
+                return@hookAfter
+            }
             if (lastStorageRef?.get() === storageObj) return@hookAfter
             initializeDatabase(storageObj)
         }
@@ -604,7 +612,9 @@ object WeDatabaseApi : ApiFeature(), IResolveDex {
         if (wrapperObj == null) {
             lastFailedStorageClass = storageClassName
             lastFailedAt = nowMs
-            WeLogger.w(
+            // 一天会走到几千次（getCoreStorage 被高频调用），W 级会把日志刷满，
+            // 真正的错误反而看不到 —— 降成 D，只在诊断页看。
+            WeLogger.d(
                 TAG,
                 "initializeDatabase: CoreStorage(${storageObj.javaClass.name}) 中未找到 SqliteDB wrapper，本次跳过"
             )
@@ -774,28 +784,36 @@ object WeDatabaseApi : ApiFeature(), IResolveDex {
         }
     }
 
+    /** 按 wxid 取「备注」（conRemark）；群聊的备注就是群备注。查不到返回空串。 */
+    fun remarkOf(wxId: String): String {
+        if (wxId.isEmpty()) return ""
+        return try {
+            val result = executeQuery(
+                "SELECT r.conRemark FROM rcontact r WHERE r.username = ?",
+                arrayOf<Any>(wxId)
+            )
+            if (result.isEmpty()) "" else result[0].str("conRemark")
+        } catch (e: Exception) {
+            WeLogger.d(TAG, "failed to get remark; wxid=$wxId")
+            ""
+        }
+    }
+
     fun getDisplayName(convId: String): String {
         if (convId.isEmpty()) error("convId is empty")
         try {
             val isGroup = convId.isGroupChatWxId
             // 参数化而不是拼字符串：wxid 里的引号不必再手工转义，也不会随字段变化出错。
-            val sql = if (isGroup) {
-                "SELECT r.nickname FROM rcontact r WHERE r.username = ?"
-            } else {
-                "SELECT r.conRemark, r.nickname FROM rcontact r WHERE r.username = ?"
-            }
+            // 群聊也读 conRemark：很多人用「群备注」给群起可读的名字（如小区名），
+            // 之前群聊只取 nickname，导致 WCX 各处显示仍是原始群名。
+            val sql = "SELECT r.conRemark, r.nickname FROM rcontact r WHERE r.username = ?"
             val result = executeQuery(sql, arrayOf<Any>(convId))
             if (result.isEmpty()) return convId
 
             val row = result[0]
-            return if (isGroup) {
-                val nickname = row.str("nickname")
-                nickname.ifEmpty { convId }
-            } else {
-                val conRemark = row.str("conRemark")
-                val nickname = row.str("nickname")
-                conRemark.ifEmpty { nickname.ifEmpty { convId } }
-            }
+            val conRemark = row.str("conRemark")
+            val nickname = row.str("nickname")
+            return conRemark.ifEmpty { nickname.ifEmpty { convId } }
         } catch (e: Exception) {
             WeLogger.e(TAG, "failed to get display name; wxid=$convId", e)
             return convId

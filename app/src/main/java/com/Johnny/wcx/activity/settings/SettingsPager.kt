@@ -167,7 +167,6 @@ import com.Johnny.wcx.ui.style.fxReveal
 
 @Composable
 fun SettingsPager(
-    onOpenAi: () -> Unit = {},
     onOpenLicense: () -> Unit,
     onOpenAcknowledgements: () -> Unit,
     onBack: (() -> Unit)? = null,
@@ -208,22 +207,6 @@ fun SettingsPager(
                 modifier = Modifier.fillMaxWidth().fxReveal(0),
             ) {
                 ThemeSection()
-            }
-        }
-
-        // 实验室
-        item {
-            MiuixSmallTitle(text = "实验室", modifier = Modifier.padding(top = 12.dp))
-            SoftCard(
-                contentPadding = 0,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                PrefArrow(
-                    title = "AI 助手",
-                    summary = "好友档案 · 智能建议 · 自动回复 · 群聊总结",
-                    icon = MaterialSymbols.Outlined.Article,
-                    onClick = onOpenAi,
-                )
             }
         }
 
@@ -1445,6 +1428,13 @@ fun AcknowledgementsScreen(onBack: () -> Unit) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
                         text = "本模块大量功能实现源于 wekit 模块作者，已获作者授权。",
+                        fontSize = 14.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        lineHeight = 22.sp,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "AI 好友档案与群聊总结的早期实现参考自 AARCNoa/zhiyou。",
                         fontSize = 14.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         lineHeight = 22.sp,

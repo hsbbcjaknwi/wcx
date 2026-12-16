@@ -14,7 +14,10 @@ import java.util.concurrent.CopyOnWriteArrayList
  */
 internal class MenuRegistry<T> {
 
-    private val entries = LinkedHashMap<String, List<T>>()
+    /** 一条注册记录。记住 owner，取菜单时才能按 AI 助手总开关整组剔除。 */
+    private class Entry<T>(val owner: Any, val items: List<T>)
+
+    private val entries = LinkedHashMap<String, Entry<T>>()
 
     @Volatile
     private var cached: List<T>? = null
@@ -27,7 +30,7 @@ internal class MenuRegistry<T> {
      */
     @Synchronized
     fun register(owner: Any, items: List<T>) {
-        entries[owner.javaClass.name] = items
+        entries[owner.javaClass.name] = Entry(owner, items)
         cached = null
     }
 
@@ -46,10 +49,23 @@ internal class MenuRegistry<T> {
         cached?.let { return it }
         synchronized(this) {
             cached?.let { return it }
-            return entries.values.flatten().also { cached = it }
+            return entries.values.flatMap { it.items }.also { cached = it }
         }
     }
+    /**
+     * 只保留 owner 满足 [allow] 的菜单项。
+     *
+     * 宿主菜单弹出时用它剔除「AI 助手总开关已关闭」的 AI 菜单项；带过滤时不吃缓存
+     * （菜单弹出的频率很低，注册表也很小，现算即可）。
+     */
+    fun snapshotFiltered(allow: (owner: Any) -> Boolean): List<T> = synchronized(this) {
+        val out = ArrayList<T>()
+        for (entry in entries.values) if (allow(entry.owner)) out.addAll(entry.items)
+        out
+    }
 }
+
+internal fun aiMenuOwnerAllowed(owner: Any): Boolean = true
 
 /**
  * 适用于「provider 按上下文自己算菜单项」的菜单（主页「＋」、聊天输入栏）。

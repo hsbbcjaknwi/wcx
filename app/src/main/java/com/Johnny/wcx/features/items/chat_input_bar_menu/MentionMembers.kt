@@ -86,7 +86,7 @@ object MentionMembers : SwitchFeature(), IResolveDex {
         searchPackages("com.tencent.mm.storage")
         matcher {
             usingEqStrings("Error insert message msg:%s talker:%s")
-            paramCount(3)  // 8.0.80：入库方法 2 参扩为 3 参 (f9,Z,Z)
+            paramCount(2..3)  // 8.0.79 为 2 参，8.0.80+ 为 3 参；区间匹配同时兼容两代版本
             returnType("long")
         }
     }
@@ -257,26 +257,30 @@ object MentionMembers : SwitchFeature(), IResolveDex {
     }
 
     override fun onEnable() {
-        methodInsertMessage.hookBefore {
-            val msgInfo = MessageInfo(args[0]!!)
+        if (!methodInsertMessage.isPlaceholder) {
+            methodInsertMessage.hookBefore {
+                val rawMsg = args.getOrNull(0) ?: return@hookBefore
+                val msgInfo = MessageInfo(rawMsg)
 
-            // 只处理自己发送的文本消息 (isSend=1, type=1)
-            if (msgInfo.isSend != 1 || msgInfo.typeCode != 1) return@hookBefore
+                // 只处理自己发送的文本消息 (isSend=1, type=1)
+                if (msgInfo.isSend != 1 || msgInfo.typeCode != 1) return@hookBefore
 
-            val pending = pendingStealthAt ?: return@hookBefore
+                val pending = pendingStealthAt ?: return@hookBefore
 
-            // 消费标记; talker 不匹配 (发送失败残留、用户先在别的会话发言) 时丢弃,
-            // 避免把 atuserlist 误注入无关消息
-            pendingStealthAt = null
-            if (msgInfo.talker != pending.first) return@hookBefore
+                // 消费标记; talker 不匹配 (发送失败残留、用户先在别的会话发言) 时丢弃,
+                // 避免把 atuserlist 误注入无关消息
+                pendingStealthAt = null
+                if (msgInfo.talker != pending.first) return@hookBefore
 
-            // z=false: 只改内存 msgsource, 随入库方法写入
-            methodMergeMsgSourceNode.method.invoke(
-                null,
-                args[0],
-                "<atuserlist><![CDATA[${pending.second}]]></atuserlist>",
-                false,
-            )
+                if (methodMergeMsgSourceNode.isPlaceholder) return@hookBefore
+                // z=false: 只改内存 msgsource, 随入库方法写入
+                methodMergeMsgSourceNode.method.invoke(
+                    null,
+                    rawMsg,
+                    "<atuserlist><![CDATA[${pending.second}]]></atuserlist>",
+                    false,
+                )
+            }
         }
 
         WeChatInputBarMenuApi.addProvider(provider)

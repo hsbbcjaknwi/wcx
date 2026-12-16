@@ -37,7 +37,6 @@ object NativeLoader {
         if (loadWekitNative) {
             ensureWekitNativeLoaded()
         }
-
         val mmkvDir = hostCtx.filesDir.toPath() / "mmkv"
         if (!mmkvDir.exists()) {
             mmkvDir.createDirsSafe()

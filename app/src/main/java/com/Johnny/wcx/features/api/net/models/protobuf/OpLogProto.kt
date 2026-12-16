@@ -40,7 +40,7 @@ data class OpLogRespProto(
     @ProtoNumber(2) val oplogRet: OpLogRetListProto? = null,
 ) {
     val firstOpRet: Int? get() = oplogRet?.retList?.firstOrNull()
-    val isSuccess: Boolean get() = ret == 0 && (firstOpRet == null || firstOpRet == 0)
+    val isSuccess: Boolean get() = ret == 0 && (oplogRet == null || oplogRet.retList.all { it == 0 })
 
     companion object {
         fun decode(bytes: ByteArray): OpLogRespProto = WeProto.decode(bytes)

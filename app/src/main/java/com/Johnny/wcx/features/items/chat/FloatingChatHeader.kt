@@ -57,6 +57,7 @@ import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.core.ClickableFeature
 import com.Johnny.wcx.features.core.Feature
+import com.Johnny.wcx.features.core.ILateAttach
 
 import com.Johnny.wcx.preferences.WePrefs.Companion.prefOption
 import com.Johnny.wcx.ui.content.AlertDialogContent
@@ -73,6 +74,7 @@ import com.Johnny.wcx.ui.utils.findViewWhich
 import com.Johnny.wcx.ui.utils.findViewsWhich
 import com.Johnny.wcx.ui.utils.showComposeDialog
 import com.Johnny.wcx.utils.WeLogger
+import com.Johnny.wcx.utils.android.getTopMostActivity
 import com.Johnny.wcx.utils.android.isDarkMode
 import com.Johnny.wcx.utils.reflection.int
 import java.lang.reflect.Field
@@ -85,7 +87,7 @@ import kotlin.math.roundToInt
     categories = ["聊天"],
     description = "将聊天界面顶部标题栏及标题下方挂件改为悬浮卡片形式, 带有圆角、阴影和侧边距\n"
 )
-object FloatingChatHeader : ClickableFeature(), IResolveDex {
+object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
 
     private const val TAG = "FloatingChatHeader"
 
@@ -246,6 +248,9 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
 
     /** 每个窗口是否已由本特性启用状态栏 edge-to-edge。 */
     private val edgeToEdgeApplied = WeakHashMap<Window, Boolean>()
+
+    /** 归拢页标题栏三段式/卡片样式已经应用过的标记：样式只需一次，几何需要逐帧守候。 */
+    private val convBoxStyleApplied = WeakHashMap<View, Boolean>()
 
     /** 每个会话页布局当前生效的状态栏偏移。 */
     private val statusBarOffsets = WeakHashMap<View, Int>()
@@ -785,6 +790,38 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
             ensureTipsGroupAttachListener(group)
         } ?: WeLogger.w(TAG, "ChatTipsBarGroup constructor hook target not found")
 
+    }
+
+    /**
+     * 装载完成后的补挂（见 [ILateAttach]）：v349 起装载在后台线程进行，冷启动时
+     * 聊天页布局可能先于 hook 建好，构造 / attach 两条路径都错过，悬浮标题栏要等
+     * 下一次 onLayout 才恢复。这里对当前已存在的 ChattingUILayout 直接走一遍
+     * track + reconcile，不用等用户操作。
+     */
+    override fun onLoaderReady() {
+        if (!isActive) return
+        runCatching {
+            val activity = getTopMostActivity() ?: return@runCatching
+            // 只在聊天页做遍历：首页等其他页面的视图树不扫（避免无谓的主线程开销）。
+            if (!activity.javaClass.name.contains("Chatting")) return@runCatching
+            val decor = activity.window?.decorView ?: return@runCatching
+            val layout = findChattingUILayout(decor) ?: return@runCatching
+            ensureLayoutAttachListener(layout)
+            trackLayout(layout)
+            scheduleReconcile(layout, RECONCILE_LAYOUT)
+            WeLogger.i(TAG, "late attach: reconciled existing chat layout (${activity.javaClass.simpleName})")
+        }.onFailure { WeLogger.w(TAG, "onLoaderReady failed", it) }
+    }
+
+    /** 在页面树里找 ChattingUILayout（只在补挂时调用一次，页面层级有限）。 */
+    private fun findChattingUILayout(view: View): ChattingUILayout? {
+        if (view is ChattingUILayout) return view
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                findChattingUILayout(view.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
     }
 
     private fun cacheAnimationGroupFields() {
@@ -2199,10 +2236,18 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
         decor.requestApplyInsets()
     }
 
-    /** ConvBox 的标题栏和列表位于 ActionBarOverlayLayout 的两个容器分支。 */
+    /**
+     * ConvBox 的标题栏和列表位于 ActionBarOverlayLayout 的两个容器分支。
+     *
+     * 几何修正必须**逐帧守候**而不是「修好一次就摘掉」：从会话/桌面返回时微信会在
+     * resume 之后再派发一次 inset，把标题栏 topMargin 写回状态栏高度、把内容容器
+     * topMargin 改回 0，用户看到的就是「标题栏先被顶上去、随后又落回来」的抖动。
+     * 样式（三段式/卡片）只应用一次；几何每帧按目标值对齐，且只在值变化时写。
+     */
     private fun settleConvBoxLayout(activity: Activity, contentRoot: View, cardHeader: Boolean) {
         val decor = activity.window.decorView
         val conversationHost = (contentRoot as ViewGroup).getChildAt(0)
+        var cachedTitleBar: View? = null
         val listener = object : ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
                 if (!isActive || !contentRoot.isAttachedToWindow) {
@@ -2211,13 +2256,18 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
                     }
                     return true
                 }
-                val titleBar = decor.findViewWhich<View> {
-                    it.javaClass.name == ACTION_BAR_CONTAINER_CLASS
-                } ?: return true
+                val titleBar = cachedTitleBar?.takeIf { it.isAttachedToWindow }
+                    ?: decor.findViewWhich<View> {
+                        it.javaClass.name == ACTION_BAR_CONTAINER_CLASS
+                    }?.also { cachedTitleBar = it } ?: return true
+
                 if (cardHeader) {
-                    if (segmentedHeader) applySegmentedHeader(titleBar) else {
-                        restoreSegmentedHeader(titleBar)
-                        applyCardStyle(titleBar)
+                    if (!convBoxStyleApplied.containsKey(titleBar)) {
+                        if (segmentedHeader) applySegmentedHeader(titleBar) else {
+                            restoreSegmentedHeader(titleBar)
+                            applyCardStyle(titleBar)
+                        }
+                        convBoxStyleApplied[titleBar] = true
                     }
                     // 等标题栏量出高度再取基准：此时 AppCompat 已经把状态栏 inset 写进
                     // topMargin，取到后再加间隙不会和 inset 重复。
@@ -2238,8 +2288,6 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
                     conversationHost.layoutParams = conversationParams
                     return false
                 }
-
-                decor.viewTreeObserver.removeOnPreDrawListener(this)
                 return true
             }
         }
@@ -2769,6 +2817,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
         statusBarOffsets.clear()
         statusBarWrappersNeutralized.clear()
         edgeToEdgeApplied.clear()
+        convBoxStyleApplied.clear()
     }
 
     override fun onClick(context: ComponentActivity) {

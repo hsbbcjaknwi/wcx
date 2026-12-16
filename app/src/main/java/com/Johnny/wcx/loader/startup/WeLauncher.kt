@@ -19,7 +19,6 @@ import com.Johnny.wcx.utils.MainThreadWatchdog
 import com.Johnny.wcx.utils.RuntimeConfig
 import com.Johnny.wcx.utils.TargetProcesses
 import com.Johnny.wcx.utils.WeLogger
-import com.Johnny.wcx.ai.AiProfileInitializer
 import com.Johnny.wcx.utils.crash.ExitReasonRecorder
 import com.Johnny.wcx.utils.crash.JavaCrashHandler
 import com.Johnny.wcx.utils.crash.NativeCrashHandler
@@ -48,16 +47,10 @@ object WeLauncher {
                 Thread({
                     runCatching { ProcessTimeline.recordStartup(appCtx) }
                     runCatching { ExitReasonRecorder.recordOnStartup(appCtx) }
-                    runCatching { AiProfileInitializer.recoverInterrupted() }
                 }, "WCX-ExitReason").apply { isDaemon = true }.start()
             }
-        }
 
-        if (TargetProcesses.isInMain) {
             ParcelableFixer.init()
-
-            // 兜底：「资源表里有 ID、APK 里没有文件」的 res/raw/*.svg 会让微信自己 inflate 时闪退，
-            // 这里只对该类资源做降级（其它资源零开销），详见 ResourceFallbackGuard 注释。
             com.Johnny.wcx.utils.fix.ResourceFallbackGuard.install()
 
             DexCacheManager.init(
@@ -92,7 +85,6 @@ object WeLauncher {
         runCatching {
             FeaturesLoader.loadFeatures()
         }.onFailure { WeLogger.e(TAG, "failed to load hooks", it) }
-
     }
 
     /**

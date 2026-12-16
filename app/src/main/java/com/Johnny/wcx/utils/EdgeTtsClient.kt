@@ -1,18 +1,15 @@
 package com.Johnny.wcx.utils
 
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO
-import io.ktor.client.plugins.websocket.WebSocketException
-import io.ktor.client.plugins.websocket.WebSockets
-import io.ktor.client.plugins.websocket.webSocket
-import io.ktor.client.request.head
-import io.ktor.client.request.header
-import io.ktor.client.statement.HttpResponse
-import io.ktor.http.HttpHeaders
-import io.ktor.websocket.Frame
-import io.ktor.websocket.readText
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import java.io.IOException
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -21,6 +18,9 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.io.path.outputStream
 
 /**
@@ -67,9 +67,15 @@ object EdgeTtsClient : AutoCloseable {
             " (KHTML, like Gecko) Chrome/${CHROMIUM_FULL_VERSION.substringBefore('.')}.0.0.0" +
             " Safari/537.36 Edg/${CHROMIUM_FULL_VERSION.substringBefore('.')}.0.0.0"
 
-    private val httpClient = HttpClient(CIO) {
-        install(WebSockets)
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
     }
+
+    private class Handshake403Exception(message: String) : IOException(message)
 
     /**
      * 文本 -> mp3。长文本会按 4096 字节切成多段, 逐段建立 WebSocket 请求,
@@ -123,11 +129,7 @@ object EdgeTtsClient : AutoCloseable {
     ): Boolean {
         return try {
             streamChunk(chunkText, voice, rate, volume, pitch, output)
-        } catch (e: WebSocketException) {
-            // Ktor 在握手响应非 101 时抛 WebSocketException, message 形如
-            // "Handshake exception, expected status code 101 but was 403"。
-            // 这里只对 403 做时钟校正重试, 其它情况原样抛出。
-            if (!e.isHandshake403()) throw e
+        } catch (e: Handshake403Exception) {
             WeLogger.w(TAG, "WebSocket handshake returned 403; correcting clock skew and retrying", e)
             correctClockSkewFromServer()
             streamChunk(chunkText, voice, rate, volume, pitch, output)
@@ -142,7 +144,7 @@ object EdgeTtsClient : AutoCloseable {
         volume: String,
         pitch: String,
         output: java.io.OutputStream,
-    ): Boolean {
+    ): Boolean = suspendCancellableCoroutine { cont ->
         val requestId = UUID.randomUUID().toString().replace("-", "")
         val connectionId = UUID.randomUUID().toString().replace("-", "")
         val url = WSS_URL +
@@ -151,72 +153,77 @@ object EdgeTtsClient : AutoCloseable {
                 "&Sec-MS-GEC=${generateSecMsGec()}" +
                 "&Sec-MS-GEC-Version=1-$CHROMIUM_FULL_VERSION"
 
+        val request = Request.Builder()
+            .url(url)
+            .header("Pragma", "no-cache")
+            .header("Cache-Control", "no-cache")
+            .header("Origin", ORIGIN)
+            .header("User-Agent", USER_AGENT)
+            .header("Cookie", "muid=${generateMuid()};")
+            .build()
+
         var audioReceived = false
-        httpClient.webSocket(
-            urlString = url,
-            request = {
-                header(HttpHeaders.Pragma, "no-cache")
-                header(HttpHeaders.CacheControl, "no-cache")
-                header(HttpHeaders.Origin, ORIGIN)
-                header(HttpHeaders.UserAgent, USER_AGENT)
-                header(HttpHeaders.Cookie, "muid=${generateMuid()};")
-            },
-        ) {
-            WeLogger.d(TAG, "WebSocket connected")
-            send(Frame.Text(buildSpeechConfigMessage()))
-            send(Frame.Text(buildSsmlMessage(requestId, voice, rate, volume, pitch, chunkText)))
+        val ws = httpClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                WeLogger.d(TAG, "WebSocket connected")
+                webSocket.send(buildSpeechConfigMessage())
+                webSocket.send(buildSsmlMessage(requestId, voice, rate, volume, pitch, chunkText))
+            }
 
-            for (frame in incoming) {
-                when (frame) {
-                    is Frame.Text -> {
-                        val headerBlock = frame.readText().substringBefore("\r\n\r\n")
-                        if (parseHeaderBlock(headerBlock)["Path"] == "turn.end") break
-                    }
-
-                    is Frame.Binary -> {
-                        val data = frame.data
-                        if (data.size < 2) continue
-                        // 二进制帧格式: [2字节大端长度][头部文本][音频数据]
-                        val headerLength =
-                            data[0].toInt() and 0xFF shl 8 or (data[1].toInt() and 0xFF)
-                        val headers = parseHeaderBlock(
-                            String(data, 2, headerLength, Charsets.UTF_8),
-                        )
-                        if (headers["Path"] == "audio") {
-                            val audioStart = 2 + headerLength
-                            if (audioStart < data.size) {
-                                output.write(data, audioStart, data.size - audioStart)
-                                audioReceived = true
-                            }
-                        }
-                    }
-
-                    else -> Unit
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val headerBlock = text.substringBefore("\r\n\r\n")
+                if (parseHeaderBlock(headerBlock)["Path"] == "turn.end") {
+                    webSocket.close(1000, "done")
+                    if (cont.isActive) cont.resume(audioReceived)
                 }
             }
-        }
-        return audioReceived
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                val data = bytes.toByteArray()
+                if (data.size < 2) return
+                val headerLength = data[0].toInt() and 0xFF shl 8 or (data[1].toInt() and 0xFF)
+                val audioStart = 2 + headerLength
+                if (audioStart > data.size) return
+                val headers = parseHeaderBlock(String(data, 2, headerLength, Charsets.UTF_8))
+                if (headers["Path"] == "audio" && audioStart < data.size) {
+                    synchronized(output) {
+                        output.write(data, audioStart, data.size - audioStart)
+                    }
+                    audioReceived = true
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (cont.isActive) cont.resume(audioReceived)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!cont.isActive) return
+                if (response?.code == 403) {
+                    cont.resumeWithException(Handshake403Exception("Handshake returned 403"))
+                } else {
+                    cont.resumeWithException(t)
+                }
+            }
+        })
+        cont.invokeOnCancellation { ws.cancel() }
     }
 
-    private fun WebSocketException.isHandshake403(): Boolean =
-        message?.contains("was 403") == true
-
-    /**
-     * 复刻 edge-tts 的 drm.py: 拿一个普通 HTTPS 请求的响应 Date 头当作服务器时间,
-     * 累加校正本地时钟偏差 clockSkewSeconds。之后 generateSecMsGec 会带上这个偏差。
-     * 与原库不同: Ktor 的 WebSocketException 不携带握手响应头, 所以这里单独发一个请求取 Date。
-     */
-    private suspend fun correctClockSkewFromServer() {
-        val response: HttpResponse = httpClient.head(VOICE_LIST_URL) {
-            header(HttpHeaders.UserAgent, USER_AGENT)
+    private suspend fun correctClockSkewFromServer() = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(VOICE_LIST_URL)
+            .head()
+            .header("User-Agent", USER_AGENT)
+            .build()
+        httpClient.newCall(req).execute().use { response ->
+            val serverDate = response.header("Date")
+                ?: throw IllegalStateException("服务器响应缺少 Date 头, 无法校正时钟偏差")
+            val serverEpochSeconds = parseRfc1123Date(serverDate)
+                ?: throw IllegalStateException("无法解析服务器 Date 头: $serverDate")
+            val clientEpochSeconds = System.currentTimeMillis() / 1000.0 + clockSkewSeconds
+            clockSkewSeconds += serverEpochSeconds - clientEpochSeconds
+            WeLogger.i(TAG, "clock skew corrected")
         }
-        val serverDate = response.headers[HttpHeaders.Date]
-            ?: throw IllegalStateException("服务器响应缺少 Date 头, 无法校正时钟偏差")
-        val serverEpochSeconds = parseRfc1123Date(serverDate)
-            ?: throw IllegalStateException("无法解析服务器 Date 头: $serverDate")
-        val clientEpochSeconds = System.currentTimeMillis() / 1000.0 + clockSkewSeconds
-        clockSkewSeconds += serverEpochSeconds - clientEpochSeconds
-        WeLogger.i(TAG, "clock skew corrected")
     }
 
     /** 解析 RFC 1123 (RFC 2616) 日期字符串为 Unix 秒。例: "Wed, 21 Oct 2015 07:28:00 GMT"。 */
@@ -407,5 +414,8 @@ object EdgeTtsClient : AutoCloseable {
             }
             .toMap()
 
-    override fun close() = httpClient.close()
+    override fun close() {
+        httpClient.dispatcher.executorService.shutdown()
+        httpClient.connectionPool.evictAll()
+    }
 }

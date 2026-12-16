@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.luckypray.dexkit.DexKitBridge
@@ -128,6 +129,11 @@ fun DexResolver(
             item.resolveAllDex(dexKit)
 
             DexCacheManager.saveItemCache(item)
+            // 逐委托容错会把「锚点在本版本彻底失效」也当成解析成功，缓存里依旧缺 key；
+            // 这里自检一次，仍不完整的记入抑制表，避免下次启动重复弹窗、点重启再弹。
+            if (!DexCacheManager.isItemCacheValid(item)) {
+                DexCacheManager.suppressItem(item)
+            }
             progressChannel.send(ScanProgress.Complete(displayName))
             ScanResult.Success(displayName)
         } catch (e: Exception) {
@@ -176,6 +182,30 @@ fun DexResolver(
                 val failed = results.filterIsInstance<ScanResult.Failed>()
                 elapsedMs = android.os.SystemClock.elapsedRealtime() - startedAt
                 phase = DialogPhase.Done(failed)
+
+                // 解析成功的功能立刻启用。
+                // 之前只把结果写进缓存、不 startup，必须等用户再重启一次微信才生效——
+                // 表现就是「刚装完新版本，一堆功能开关是开的却完全不工作」。
+                val succeededNames = results.filterIsInstance<ScanResult.Success>()
+                    .map { it.displayName }
+                    .toSet()
+                if (succeededNames.isNotEmpty()) {
+                    val started = withContext(Dispatchers.Main) {
+                        var count = 0
+                        outdatedItems.forEach { item ->
+                            val name = (item as? BaseFeature)?.displayName ?: return@forEach
+                            if (name !in succeededNames) return@forEach
+                            runCatching { (item as? BaseFeature)?.startup() }
+                                .onSuccess { count++ }
+                                .onFailure { WeLogger.e(TAG, "startup after resolve failed: " + name, it) }
+                        }
+                        count
+                    }
+                    WeLogger.i(
+                        TAG,
+                        "解析完成：成功 " + succeededNames.size + " 个，已立即启用 " + started + " 个（其余等待下次启动）"
+                    )
+                }
             } catch (e: Exception) {
                 WeLogger.e(TAG, "scanning failed", e)
                 phase = DialogPhase.Error("扫描过程中发生未知错误: ${e.message}")

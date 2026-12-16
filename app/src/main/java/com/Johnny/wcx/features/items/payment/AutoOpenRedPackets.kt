@@ -229,6 +229,7 @@ object AutoOpenRedPackets : ClickableFeature(), WeDatabaseListenerApi.IInsertLis
                     money = displayAmount,
                     msgType = redPacketTypeLabel(info.msgType),
                     timestamp = System.currentTimeMillis(),
+                    redPacketId = info.sendId,
                 )
             }
 
