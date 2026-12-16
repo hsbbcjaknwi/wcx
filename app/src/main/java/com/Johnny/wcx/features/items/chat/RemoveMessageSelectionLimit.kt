@@ -27,8 +27,13 @@ object RemoveMessageSelectionLimit : SwitchFeature(), IResolveDex {
     private const val SELECTION_LIMIT = 100
 
     private val methodToggleMessageSelection by dexMethod(allowFailure = true) {
+        if (WeMessageApi.classChattingDataAdapter.isPlaceholder) {
+            searchPackages("${PackageNames.WECHAT}.ui.chatting.adapter")
+        }
         matcher {
-            declaredClass(WeMessageApi.classChattingDataAdapter.clazz)
+            if (!WeMessageApi.classChattingDataAdapter.isPlaceholder) {
+                declaredClass(WeMessageApi.classChattingDataAdapter.clazz)
+            }
             usingNumbers(SELECTION_LIMIT)
             paramTypes("${PackageNames.WECHAT}.plugin.msg.MsgIdTalker")
             returnType(bool)
@@ -36,8 +41,13 @@ object RemoveMessageSelectionLimit : SwitchFeature(), IResolveDex {
     }
 
     private val methodGetSelectedMessageCount by dexMethod(allowFailure = true) {
+        if (WeMessageApi.classChattingDataAdapter.isPlaceholder) {
+            searchPackages("${PackageNames.WECHAT}.ui.chatting.adapter")
+        }
         matcher {
-            declaredClass(WeMessageApi.classChattingDataAdapter.clazz)
+            if (!WeMessageApi.classChattingDataAdapter.isPlaceholder) {
+                declaredClass(WeMessageApi.classChattingDataAdapter.clazz)
+            }
             addUsingField {
                 type(CopyOnWriteArraySet::class.java)
             }
@@ -102,17 +112,23 @@ object RemoveMessageSelectionLimit : SwitchFeature(), IResolveDex {
     private val tempRemovedSelections = ThreadLocal<TemporarilyRemovedSelections?>()
 
     override fun onEnable() {
-        // 8.0.77: ChattingDataAdapterV3 已移除, 相关 matcher 降级 placeholder, 本功能禁用
-        if (WeMessageApi.classChattingDataAdapter.isPlaceholder) {
-            WeLogger.w("RemoveMessageSelectionLimit", "ChattingDataAdapterV3 not found, feature disabled")
+        // 8.0.77+: 若 ChattingDataAdapter 或任一关键多选锚点未命中，安全降级不抛异常
+        if (WeMessageApi.classChattingDataAdapter.isPlaceholder ||
+            methodGetSelectedMessageCount.isPlaceholder ||
+            methodToggleMessageSelection.isPlaceholder
+        ) {
+            WeLogger.w(
+                "RemoveMessageSelectionLimit",
+                "ChattingDataAdapter selection anchor missing, feature disabled"
+            )
             return
         }
         listOf(
             methodSetQuickSelectViewEnabled1,
             methodSetQuickSelectViewEnabled2
-        ).forEach {
+        ).filterNot { it.isPlaceholder }.forEach {
             it.hookBefore {
-                args[0] = true
+                if (args.isNotEmpty()) args[0] = true
             }
         }
 

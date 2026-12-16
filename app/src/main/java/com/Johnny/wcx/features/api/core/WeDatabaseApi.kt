@@ -40,6 +40,14 @@ object WeDatabaseApi : ApiFeature(), IResolveDex {
             usingEqStrings("MicroMsg.MMKernel", "Kernel not null, has initialized.")
         }
     }
+    private val classCoreStorage by dexClass {
+        matcher {
+            usingEqStrings(
+                "MMKernel.CoreStorage",
+                "CheckData path[%s] blocksize:%s blockcount:%s availcount:%s"
+            )
+        }
+    }
     private val methodGetStorage by dexMethod {
         matcher {
             declaredClass(classMmKernel.clazz)
@@ -51,14 +59,6 @@ object WeDatabaseApi : ApiFeature(), IResolveDex {
             // 导致 storageObj 是 MMKernel，随后 initializeDatabase 在其上找不到 SqliteDB 字段而整条「数据库服务」装挂。
             returnType = classCoreStorage.clazz.name
             usingStrings("Kernel not initialized by MMApplication!")
-        }
-    }
-    private val classCoreStorage by dexClass {
-        matcher {
-            usingEqStrings(
-                "MMKernel.CoreStorage",
-                "CheckData path[%s] blocksize:%s blockcount:%s availcount:%s"
-            )
         }
     }
     private val classConfigStorage by dexClass {

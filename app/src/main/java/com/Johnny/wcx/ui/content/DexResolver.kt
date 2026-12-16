@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.dexkit.cache.DexCacheManager
 import com.Johnny.wcx.dexkit.resolution.resolveAllDex
+import com.Johnny.wcx.features.core.ApiFeature
 import com.Johnny.wcx.features.core.BaseFeature
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.copyToClipboard
@@ -158,23 +159,26 @@ fun DexResolver(
                     for (p in progressChannel) updateProgress(p)
                 }
 
-                // parallel scan — hold a single DexKit lease for the scan, then release so native memory is freed
+                // Two-phase parallel scan: resolve all ApiFeature items first so dependent features
+                // (e.g. RemoveMessageSelectionLimit -> WeMessageApi.classChattingDataAdapter)
+                // never race against uninitialized API delegates.
+                val (apiItems, featureItems) = outdatedItems.partition { it is ApiFeature }
+                val orderedItems = apiItems + featureItems
                 val results = withDexKitSuspending { dexKit ->
-                    outdatedItems.asFlow()
-                        .map { item ->
-                            async(Dispatchers.IO) {
-                                dexScanSemaphore.withPermit {
-                                    scanItem(
-                                        item,
-                                        dexKit,
-                                        progressChannel
-                                    )
+                    suspend fun runBatch(batch: List<IResolveDex>): List<ScanResult> =
+                        batch.asFlow()
+                            .map { item ->
+                                async(Dispatchers.IO) {
+                                    dexScanSemaphore.withPermit {
+                                        scanItem(item, dexKit, progressChannel)
+                                    }
                                 }
                             }
-                        }
-                        .buffer(8)
-                        .map { it.await() }
-                        .toList()
+                            .buffer(8)
+                            .map { it.await() }
+                            .toList()
+
+                    runBatch(apiItems) + runBatch(featureItems)
                 }
 
                 progressChannel.close()
@@ -192,7 +196,7 @@ fun DexResolver(
                 if (succeededNames.isNotEmpty()) {
                     val started = withContext(Dispatchers.Main) {
                         var count = 0
-                        outdatedItems.forEach { item ->
+                        orderedItems.forEach { item ->
                             val name = (item as? BaseFeature)?.displayName ?: return@forEach
                             if (name !in succeededNames) return@forEach
                             runCatching { (item as? BaseFeature)?.startup() }

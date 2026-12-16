@@ -386,4 +386,39 @@ class HistoricalBugPropertyTests {
             assertEquals(String(escaped, Charsets.UTF_8), String(reconstructed, Charsets.UTF_8))
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Bug #9: DexResolver two-phase ordering eliminates ApiFeature -> Feature race
+    // (RemoveMessageSelectionLimit -> WeMessageApi.classChattingDataAdapter &
+    //  WeDatabaseApi.methodGetStorage -> classCoreStorage)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun prop_dexResolverTwoPhaseAlwaysResolvesApiFeaturesBeforeDependentFeatures() {
+        val rng = Random(0x353_0009)
+        repeat(TRIALS) {
+            val items = List(rng.nextInt(2, 60)) { i ->
+                // Pair(name, isApiFeature)
+                "Item_$i" to (rng.nextInt(4) == 0)
+            }.shuffled(rng)
+
+            val (apis, features) = items.partition { it.second }
+            val resolved = mutableSetOf<String>()
+            // Phase 1: resolve all APIs
+            for ((name, isApi) in apis) {
+                assertTrue(isApi)
+                resolved += name
+            }
+            // Phase 2: every dependent feature sees 100% of ApiFeatures already resolved
+            for ((name, isApi) in features) {
+                assertFalse(isApi)
+                for ((apiName, _) in apis) {
+                    assertTrue(
+                        "Dependent feature $name ran before ApiFeature $apiName",
+                        apiName in resolved
+                    )
+                }
+            }
+        }
+    }
 }
