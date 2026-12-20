@@ -23,11 +23,19 @@ inline fun formatEpoch(epochMs: Long, includeDate: Boolean = false): String {
     return formatEpoch(epochMs, if (includeDate) "yyyy/MM/dd HH:mm:ss" else "HH:mm:ss")
 }
 
+@Volatile
+private var cachedPatternFormatter: Pair<String, DateTimeFormatter>? = null
+
 fun formatEpoch(epochMs: Long, pattern: String): String {
-    val formatter =
+    val cached = cachedPatternFormatter
+    val formatter = if (cached != null && cached.first == pattern) {
+        cached.second
+    } else {
         DateTimeFormatter.ofPattern(pattern)
             .withZone(ZoneId.of("Asia/Shanghai"))
             .withLocale(Locale.CHINA)
+            .also { cachedPatternFormatter = pattern to it }
+    }
 
     return formatter.format(Instant.ofEpochMilli(epochMs))
 }

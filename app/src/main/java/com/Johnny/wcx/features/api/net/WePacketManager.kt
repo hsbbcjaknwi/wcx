@@ -10,6 +10,9 @@ object WePacketManager {
     private const val MAX_PACKET_LOG_CHARS = 48_000
     private val listeners = CopyOnWriteArrayList<IWePacketInterceptor>()
 
+    internal val hasActiveInterceptors: Boolean
+        get() = listeners.isNotEmpty() || Preferences.verboseLog
+
     private fun boundedPacketJson(data: WeProtoData): String {
         val json = data.toJsonObject().toString()
         return if (json.length <= MAX_PACKET_LOG_CHARS) json else

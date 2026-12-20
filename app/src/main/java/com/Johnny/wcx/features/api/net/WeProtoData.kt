@@ -8,6 +8,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.regex.Pattern
 
@@ -15,6 +17,7 @@ import java.util.regex.Pattern
 class WeProtoData private constructor() {
 
     private val fields = mutableListOf<Field>()
+    private var originalMessageBytes: ByteArray? = null
     var packetPrefix: ByteArray = ByteArray(0)
         private set
 
@@ -35,13 +38,18 @@ class WeProtoData private constructor() {
 
     companion object {
         private const val TAG = "WeProtoData"
+        private const val MAX_SUB_PARSE_DEPTH = 16
+        private val HEX_CHARS = "0123456789ABCDEF".toCharArray()
 
         fun fromBytes(b: ByteArray): WeProtoData {
             val data = WeProtoData()
             if (hasPacketPrefix(b)) {
                 data.packetPrefix = b.copyOfRange(0, 4)
-                data.parseMessageBytes(b.copyOfRange(4, b.size))
+                val body = b.copyOfRange(4, b.size)
+                data.originalMessageBytes = body
+                data.parseMessageBytes(body)
             } else {
+                data.originalMessageBytes = b
                 data.parseMessageBytes(b)
             }
             return data
@@ -49,6 +57,7 @@ class WeProtoData private constructor() {
 
         fun fromMessageBytes(b: ByteArray): WeProtoData {
             val data = WeProtoData()
+            data.originalMessageBytes = b
             data.parseMessageBytes(b)
             return data
         }
@@ -86,7 +95,13 @@ class WeProtoData private constructor() {
 
         fun bytesToHex(bytes: ByteArray?): String {
             if (bytes == null || bytes.isEmpty()) return ""
-            return bytes.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
+            val out = CharArray(bytes.size * 2)
+            for (i in bytes.indices) {
+                val v = bytes[i].toInt() and 0xFF
+                out[i * 2] = HEX_CHARS[v ushr 4]
+                out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+            }
+            return String(out)
         }
 
         private fun stripNonHex(s: String?): String =
@@ -95,44 +110,210 @@ class WeProtoData private constructor() {
         private fun tryDecodeUtf8Roundtrip(b: ByteArray?): String? {
             if (b == null) return null
             return runCatching {
-                val s = String(b, StandardCharsets.UTF_8)
-                s.takeIf { s.toByteArray(StandardCharsets.UTF_8).contentEquals(b) }
+                val decoder = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                decoder.decode(ByteBuffer.wrap(b)).toString()
             }.getOrNull()
         }
 
-        private fun tryParseSubMessageStrong(bytes: ByteArray?): WeProtoData? {
-            if (bytes == null || bytes.isEmpty()) return null
+        private fun isValidWireMessage(bytes: ByteArray): Boolean {
+            if (bytes.size < 2) return false
+            var pos = 0
+            val len = bytes.size
+            var fieldCount = 0
+            while (pos < len) {
+                val tagRes = readVarint32(bytes, pos, len) ?: return false
+                val tag = tagRes.first
+                pos = tagRes.second
+                if (tag == 0) return false
+                val fieldNumber = tag ushr 3
+                val wireType = tag and 7
+                if (fieldNumber <= 0) return false
+                when (wireType) {
+                    0 -> {
+                        val vRes = skipVarint64(bytes, pos, len) ?: return false
+                        pos = vRes
+                    }
+                    1 -> {
+                        if (len - pos < 8) return false
+                        pos += 8
+                    }
+                    2 -> {
+                        val lRes = readVarint32(bytes, pos, len) ?: return false
+                        val fieldLen = lRes.first
+                        pos = lRes.second
+                        if (fieldLen < 0 || fieldLen > len - pos) return false
+                        pos += fieldLen
+                    }
+                    5 -> {
+                        if (len - pos < 4) return false
+                        pos += 4
+                    }
+                    else -> return false
+                }
+                fieldCount++
+            }
+            return fieldCount > 0 && pos == len
+        }
+
+        private fun readVarint32(buf: ByteArray, start: Int, end: Int): Pair<Int, Int>? {
+            var pos = start
+            var shift = 0
+            var result = 0
+            while (shift < 32) {
+                if (pos >= end) return null
+                val b = buf[pos++].toInt()
+                if (shift == 28 && (b and 0x78) != 0) return null
+                result = result or ((b and 0x7F) shl shift)
+                if ((b and 0x80) == 0) {
+                    return if (result >= 0) result to pos else null
+                }
+                shift += 7
+            }
+            return null
+        }
+
+        private fun skipVarint64(buf: ByteArray, start: Int, end: Int): Int? {
+            var pos = start
+            var count = 0
+            while (count < 10) {
+                if (pos >= end) return null
+                val b = buf[pos++].toInt()
+                if ((b and 0x80) == 0) {
+                    return if (count == 9 && (b and 0xFE) != 0) null else pos
+                }
+                count++
+            }
+            return null
+        }
+
+        private fun varintSize32(value: Int): Int {
+            var v = value
+            var size = 1
+            while ((v and 0x7F.inv()) != 0) {
+                v = v ushr 7
+                size++
+            }
+            return size
+        }
+
+        private fun writeVarint32(buf: ByteArray, start: Int, value: Int): Int {
+            var pos = start
+            var v = value
+            while ((v and 0x7F.inv()) != 0) {
+                buf[pos++] = ((v and 0x7F) or 0x80).toByte()
+                v = v ushr 7
+            }
+            buf[pos++] = v.toByte()
+            return pos
+        }
+
+        /**
+         * Lightweight single-pass protobuf wire-format rewriter for a single top-level UTF-8 field.
+         *
+         * Preserves every other field verbatim without sub-message parsing, JSON conversion,
+         * hex-encoding, or ByteArrayOutputStream resizing. Returns `null` when unchanged or
+         * when the wire format / target field is invalid, absent, duplicated, or non-UTF-8.
+         */
+        internal fun rewriteTopLevelStringField(
+            bytes: ByteArray,
+            targetFieldNumber: Int,
+            transform: (String) -> String?,
+        ): ByteArray? {
+            if (bytes.isEmpty() || targetFieldNumber <= 0) return null
+            var pos = 0
+            val len = bytes.size
+            var matchCount = 0
+            var matchTagEnd = -1
+            var matchValueStart = -1
+            var matchValueEnd = -1
+
+            while (pos < len) {
+                val tagRes = readVarint32(bytes, pos, len) ?: return null
+                val tag = tagRes.first
+                val tagEnd = tagRes.second
+                if (tag == 0) return null
+                val fieldNumber = tag ushr 3
+                val wireType = tag and 7
+                if (fieldNumber <= 0) return null
+                pos = tagEnd
+
+                when (wireType) {
+                    0 -> {
+                        if (fieldNumber == targetFieldNumber) return null
+                        pos = skipVarint64(bytes, pos, len) ?: return null
+                    }
+                    1 -> {
+                        if (fieldNumber == targetFieldNumber) return null
+                        if (len - pos < 8) return null
+                        pos += 8
+                    }
+                    2 -> {
+                        val lRes = readVarint32(bytes, pos, len) ?: return null
+                        val fieldLen = lRes.first
+                        val valueStart = lRes.second
+                        if (fieldLen < 0 || fieldLen > len - valueStart) return null
+                        val valueEnd = valueStart + fieldLen
+                        if (fieldNumber == targetFieldNumber) {
+                            matchCount++
+                            if (matchCount > 1) return null
+                            matchTagEnd = tagEnd
+                            matchValueStart = valueStart
+                            matchValueEnd = valueEnd
+                        }
+                        pos = valueEnd
+                    }
+                    5 -> {
+                        if (fieldNumber == targetFieldNumber) return null
+                        if (len - pos < 4) return null
+                        pos += 4
+                    }
+                    else -> return null
+                }
+            }
+
+            if (pos != len || matchCount != 1) return null
+
+            val decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            val currentVal = try {
+                decoder.decode(ByteBuffer.wrap(bytes, matchValueStart, matchValueEnd - matchValueStart)).toString()
+            } catch (_: Throwable) {
+                return null
+            }
+
+            val newVal = transform(currentVal) ?: return null
+            if (newVal == currentVal) return null
+
+            val newValBytes = newVal.toByteArray(StandardCharsets.UTF_8)
+            val newLenSize = varintSize32(newValBytes.size)
+            val tailLen = len - matchValueEnd
+            val out = ByteArray(matchTagEnd + newLenSize + newValBytes.size + tailLen)
+            System.arraycopy(bytes, 0, out, 0, matchTagEnd)
+            val afterLen = writeVarint32(out, matchTagEnd, newValBytes.size)
+            System.arraycopy(newValBytes, 0, out, afterLen, newValBytes.size)
+            System.arraycopy(bytes, matchValueEnd, out, afterLen + newValBytes.size, tailLen)
+            return out
+        }
+
+        private fun tryParseSubMessageStrong(bytes: ByteArray?, depth: Int = 0): WeProtoData? {
+            if (bytes == null || depth >= MAX_SUB_PARSE_DEPTH || !isValidWireMessage(bytes)) return null
             return runCatching {
                 val sub = WeProtoData()
+                sub.originalMessageBytes = bytes
                 sub.parseMessageBytes(bytes)
                 if (sub.fields.isEmpty()) return null
-                val re = sub.toMessageBytes()
+                val re = sub.encodeMessageBytesOrThrow()
                 sub.takeIf { re.contentEquals(bytes) }
             }.getOrNull()
         }
-
-        private fun analyzeLenValue(lv: LenValue) {
-            tryParseSubMessageStrong(lv.raw)?.let {
-                lv.subMessage = it
-                lv.utf8 = null
-                lv.view = LenView.SUB
-                return
-            }
-            tryDecodeUtf8Roundtrip(lv.raw)?.let {
-                lv.utf8 = it
-                lv.subMessage = null
-                lv.view = LenView.UTF8
-                return
-            }
-            lv.utf8 = null
-            lv.subMessage = null
-            lv.view = LenView.HEX
-        }
     }
 
-    private fun ensureSubParsedStrong(lv: LenValue): WeProtoData? {
+    private fun ensureSubParsedStrong(lv: LenValue, depth: Int = 0): WeProtoData? {
         lv.subMessage?.let { return it }
-        return tryParseSubMessageStrong(lv.raw)?.also { lv.subMessage = it }
+        return tryParseSubMessageStrong(lv.raw, depth)?.also { lv.subMessage = it }
     }
 
     private fun ensureUtf8Decoded(lv: LenValue): String? {
@@ -142,6 +323,7 @@ class WeProtoData private constructor() {
 
     fun clear() {
         fields.clear()
+        originalMessageBytes = null
         packetPrefix = ByteArray(0)
     }
 
@@ -163,7 +345,6 @@ class WeProtoData private constructor() {
                 1 -> fields.add(Field(fieldNumber, wireType, input.readFixed64()))
                 2 -> {
                     val lv = LenValue(input.readByteArray())
-                    analyzeLenValue(lv)
                     fields.add(Field(fieldNumber, wireType, lv))
                 }
 
@@ -172,11 +353,13 @@ class WeProtoData private constructor() {
         }
     }
 
-    fun toJsonObject(): JSONObject {
+    fun toJsonObject(): JSONObject = toJsonObject(0)
+
+    private fun toJsonObject(depth: Int): JSONObject {
         val obj = JSONObject()
         for (f in fields) {
             val k = f.fieldNumber.toString()
-            val jsonVal = fieldValueToJsonValue(f)
+            val jsonVal = fieldValueToJsonValue(f, depth)
             if (!obj.has(k)) {
                 obj.put(k, jsonVal)
             } else {
@@ -189,19 +372,19 @@ class WeProtoData private constructor() {
         return obj
     }
 
-    private fun fieldValueToJsonValue(f: Field): Any {
+    private fun fieldValueToJsonValue(f: Field, depth: Int): Any {
         if (f.wireType != 2) return f.value
         val lv = f.value as LenValue
         return when (lv.view) {
             LenView.AUTO, LenView.SUB -> {
-                ensureSubParsedStrong(lv)?.also { lv.view = LenView.SUB }?.toJsonObject()
+                ensureSubParsedStrong(lv, depth)?.also { lv.view = LenView.SUB }?.toJsonObject(depth + 1)
                     ?: ensureUtf8Decoded(lv)?.also { lv.view = LenView.UTF8 }
                     ?: ("hex->" + bytesToHex(lv.raw)).also { lv.view = LenView.HEX }
             }
 
             LenView.UTF8 -> {
                 ensureUtf8Decoded(lv)
-                    ?: ensureSubParsedStrong(lv)?.toJsonObject()
+                    ?: ensureSubParsedStrong(lv, depth)?.toJsonObject(depth + 1)
                     ?: ("hex->" + bytesToHex(lv.raw))
             }
 
@@ -209,41 +392,47 @@ class WeProtoData private constructor() {
         }
     }
 
-    fun toMessageBytes(): ByteArray {
-        val bos = ByteArrayOutputStream()
+    private fun encodeMessageBytesOrThrow(): ByteArray {
+        val bos = ByteArrayOutputStream(originalMessageBytes?.size ?: 64)
         val out = CodedOutputStream.newInstance(bos)
-        return runCatching {
-            for (f in fields) {
-                when (f.wireType) {
-                    0 -> {
-                        val v = f.value as Long
-                        if (v >= 0) out.writeUInt64(
-                            f.fieldNumber,
-                            v
-                        ) else out.writeInt64(f.fieldNumber, v)
-                    }
-
-                    1 -> out.writeFixed64(f.fieldNumber, f.value as Long)
-                    2 -> {
-                        val lv = f.value as LenValue
-                        if (lv.subMessage != null) {
-                            val newRaw = lv.subMessage!!.toMessageBytes()
-                            if (!newRaw.contentEquals(lv.raw)) lv.raw = newRaw
-                        } else if (lv.utf8 != null && lv.view == LenView.UTF8) {
-                            val newRaw = lv.utf8!!.toByteArray(StandardCharsets.UTF_8)
-                            if (!newRaw.contentEquals(lv.raw)) lv.raw = newRaw
-                        }
-                        out.writeByteArray(f.fieldNumber, lv.raw)
-                    }
-
-                    5 -> out.writeFixed32(f.fieldNumber, f.value as Int)
+        for (f in fields) {
+            when (f.wireType) {
+                0 -> {
+                    val v = f.value as Long
+                    if (v >= 0) out.writeUInt64(
+                        f.fieldNumber,
+                        v
+                    ) else out.writeInt64(f.fieldNumber, v)
                 }
+
+                1 -> out.writeFixed64(f.fieldNumber, f.value as Long)
+                2 -> {
+                    val lv = f.value as LenValue
+                    if (lv.subMessage != null) {
+                        val newRaw = lv.subMessage!!.encodeMessageBytesOrThrow()
+                        if (!newRaw.contentEquals(lv.raw)) lv.raw = newRaw
+                    } else if (lv.utf8 != null && lv.view == LenView.UTF8) {
+                        val newRaw = lv.utf8!!.toByteArray(StandardCharsets.UTF_8)
+                        if (!newRaw.contentEquals(lv.raw)) lv.raw = newRaw
+                    }
+                    out.writeByteArray(f.fieldNumber, lv.raw)
+                }
+
+                5 -> out.writeFixed32(f.fieldNumber, f.value as Int)
             }
-            out.flush()
-            bos.toByteArray()
-        }.getOrElse {
-            WeLogger.e(TAG, "toBytes failed", it)
-            ByteArray(0)
+        }
+        out.flush()
+        return bos.toByteArray()
+    }
+
+    fun toMessageBytes(): ByteArray {
+        return try {
+            encodeMessageBytesOrThrow()
+        } catch (t: Throwable) {
+            WeLogger.e(TAG, "toBytes failed", t)
+            // Never return ByteArray(0) on failure: preserve original bytes if available,
+            // otherwise propagate so callers never silently wipe DB/packet payloads.
+            originalMessageBytes ?: throw t
         }
     }
 

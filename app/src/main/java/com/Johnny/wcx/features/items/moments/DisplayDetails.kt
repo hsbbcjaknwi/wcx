@@ -41,7 +41,10 @@ import com.Johnny.wcx.ui.utils.showComposeDialog
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToast
 import com.Johnny.wcx.utils.formatEpoch
+import java.lang.ref.WeakReference
+import java.util.Collections
 import java.util.Locale
+import java.util.WeakHashMap
 
 @Feature(
     name = "底部详细信息", categories = ["朋友圈"],
@@ -50,6 +53,20 @@ import java.util.Locale
 object DisplayDetails : ClickableFeature(), IResolveDex {
 
     private const val TAG = "DisplayDetails"
+    private val ATTACH_DELAYS_MS = longArrayOf(0L, 200L, 800L, 2000L)
+
+    /** Per-root/container attach guards so at most one OnGlobalLayoutListener attaches. */
+    private val attachedRoots: MutableSet<View> = Collections.newSetFromMap(WeakHashMap())
+    private val attachedContainers: MutableSet<View> = Collections.newSetFromMap(WeakHashMap())
+
+    private class ProcessedItemEntry(
+        val snsId: Long,
+        val builtText: String,
+        val timeViewRef: WeakReference<TextView>,
+        val iconHidden: Boolean,
+    )
+
+    private val processedItems = WeakHashMap<View, ProcessedItemEntry>()
 
     private var textFormat by prefOption("moments_details_text_format", DEFAULT_TEXT_FORMAT)
     private var timeFormat by prefOption("moments_details_time_format", DEFAULT_TIME_FORMAT)
@@ -70,17 +87,14 @@ object DisplayDetails : ClickableFeature(), IResolveDex {
     )
 
     override fun onEnable() {
-        listOf(
-            ImproveSnsTimelineUI::class.java,
-            SnsUserUI::class.java
-        ).forEach { clazz ->
-            clazz.reflekt().firstMethod {
-                name = "onCreate"
-                parameters(Bundle::class)
-            }.hookAfter {
-                val activity = thisObject as Activity
-                scheduleAttach(activity)
-            }
+        // SnsUserUI 不含 WxRecyclerView，仅在 ImproveSnsTimelineUI 挂列表监听，避免 4x 无效重试刷屏。
+        // SnsUserUI 的底部时间格式仍由下方的 methodGetTimeString hook 覆盖。
+        ImproveSnsTimelineUI::class.java.reflekt().firstMethod {
+            name = "onCreate"
+            parameters(Bundle::class)
+        }.hookAfter {
+            val activity = thisObject as Activity
+            scheduleAttach(activity)
         }
 
         if (!methodGetTimeString.isPlaceholder) methodGetTimeString.hookAfter {
@@ -148,17 +162,39 @@ object DisplayDetails : ClickableFeature(), IResolveDex {
     }
 
     private fun scheduleAttach(activity: Activity) {
+        if (activity is SnsUserUI) return
         val root = activity.rootView
-        intArrayOf(0, 200, 800, 2000).forEach { delay ->
-            root.postDelayed({
-                runCatching { attachToLists(root) }
-                    .onFailure { WeLogger.w(TAG, "attach failed, delay=${delay}ms") }
-            }, delay.toLong())
-        }
+        if (attachedRoots.contains(root)) return
+        scheduleAttachAttempt(activity, root, attemptIndex = 0)
     }
 
-    private fun attachToLists(root: ViewGroup) {
-        val container = root.findViewWhich<WxRecyclerView> { it is WxRecyclerView } ?: error("RecyclerView not found")
+    private fun scheduleAttachAttempt(activity: Activity, root: ViewGroup, attemptIndex: Int) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        if (attachedRoots.contains(root)) return
+        val delay = if (attemptIndex == 0) {
+            ATTACH_DELAYS_MS[0]
+        } else {
+            ATTACH_DELAYS_MS[attemptIndex] - ATTACH_DELAYS_MS[attemptIndex - 1]
+        }
+        root.postDelayed({
+            if (activity.isFinishing || activity.isDestroyed) return@postDelayed
+            if (attachedRoots.contains(root)) return@postDelayed
+            val attached = runCatching { attachToLists(root) }.getOrDefault(false)
+            if (attached) {
+                attachedRoots.add(root)
+                return@postDelayed
+            }
+            if (attemptIndex + 1 < ATTACH_DELAYS_MS.size) {
+                scheduleAttachAttempt(activity, root, attemptIndex + 1)
+            } else {
+                WeLogger.w(TAG, "attach failed after ${ATTACH_DELAYS_MS.size} attempts (${activity.javaClass.simpleName})")
+            }
+        }, delay)
+    }
+
+    private fun attachToLists(root: ViewGroup): Boolean {
+        val container = root.findViewWhich<WxRecyclerView> { it is WxRecyclerView } ?: return false
+        if (!attachedContainers.add(container)) return true
         container.viewTreeObserver.addOnGlobalLayoutListener {
             for (i in 0 until container.childCount) {
                 runCatching {
@@ -166,12 +202,25 @@ object DisplayDetails : ClickableFeature(), IResolveDex {
                 }
             }
         }
+        return true
     }
 
     private fun processItemView(itemView: View) {
         val snsInfo = locateSnsInfo(itemView) ?: return
 
         val snsId = (fieldSnsId.field.get(snsInfo) as? Number)?.toLong() ?: return
+        val cached = processedItems[itemView]
+        if (cached != null && cached.snsId == snsId) {
+            val cachedTv = cached.timeViewRef.get()
+            if (cachedTv != null && cachedTv.isVisible) {
+                val curText = cachedTv.text?.toString().orEmpty()
+                val textReady = curText == cached.builtText || !TIMESTAMP_REGEX.matches(curText.trim())
+                if (textReady && (!hideGroupIcon || cached.iconHidden)) {
+                    return
+                }
+            }
+        }
+
         val userName = (fieldUserName.field.get(snsInfo) as? String).orEmpty()
         val createTime = (fieldCreateTime.field.get(snsInfo) as? Number)?.toInt() ?: 0
         val type = (fieldType.field.get(snsInfo) as? Number)?.toInt() ?: 0
@@ -186,7 +235,7 @@ object DisplayDetails : ClickableFeature(), IResolveDex {
 
         // The getTimeString hook keeps the time view on the detail text; only fill the bare relative-time gap here.
         val originalText = timeTextView.text?.toString().orEmpty()
-        if (TIMESTAMP_REGEX.matches(originalText.trim())) {
+        val finalText = if (TIMESTAMP_REGEX.matches(originalText.trim())) {
             val built = buildBottomText(
                 snsId = snsId,
                 userName = userName,
@@ -197,17 +246,29 @@ object DisplayDetails : ClickableFeature(), IResolveDex {
             if (originalText != built) {
                 timeTextView.text = built
             }
+            built
+        } else {
+            originalText
         }
 
-        if (hideGroupIcon) {
+        var iconHidden = cached?.takeIf { it.snsId == snsId }?.iconHidden ?: false
+        if (hideGroupIcon && !iconHidden) {
             val buttons = (timeTextView.parent as? ViewGroup).findViewsWhich<View> {
                 it is WeImageView
             }.toList()
             if (buttons.size > 1) {
                 WeLogger.i(TAG, "hid visibility button")
                 buttons[0].isVisible = false
+                iconHidden = true
             }
         }
+
+        processedItems[itemView] = ProcessedItemEntry(
+            snsId = snsId,
+            builtText = finalText,
+            timeViewRef = WeakReference(timeTextView),
+            iconHidden = iconHidden,
+        )
     }
 
     private fun buildBottomText(

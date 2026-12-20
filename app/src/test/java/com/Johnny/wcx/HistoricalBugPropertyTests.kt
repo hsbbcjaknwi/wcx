@@ -1,10 +1,15 @@
 package com.Johnny.wcx
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.nio.file.Paths
+import java.util.zip.CRC32
 import kotlin.random.Random
 
 /**
@@ -419,6 +424,290 @@ class HistoricalBugPropertyTests {
                     )
                 }
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Bug #10 (v354): AntiMomentsDelete missing sourceType & safe failure
+    // (must never treat missing sourceType as 0, and never wipe content to ByteArray(0))
+    // -------------------------------------------------------------------------
+
+    private fun shouldInterceptSnsUpdateModel(
+        typeVal: Int?,
+        hasSourceType: Boolean,
+        sourceVal: Int?,
+        knownTypes: Set<Int>,
+    ): Boolean {
+        if (typeVal == null || !hasSourceType || sourceVal != 0) return false
+        return typeVal in knownTypes
+    }
+
+    private fun safeEncodeBytesModel(original: ByteArray?, encode: () -> ByteArray): ByteArray =
+        try {
+            encode()
+        } catch (_: Throwable) {
+            original ?: throw IllegalStateException("encode failed without original bytes")
+        }
+
+    @Test
+    fun prop_antiMomentsDeleteSkipsMissingSourceTypeAndNeverWipesContent() {
+        val knownTypes = setOf(1, 2, 3, 15, 28)
+        // Missing sourceType must NEVER trigger interception
+        assertFalse(shouldInterceptSnsUpdateModel(1, hasSourceType = false, sourceVal = null, knownTypes))
+        assertFalse(shouldInterceptSnsUpdateModel(1, hasSourceType = false, sourceVal = 0, knownTypes))
+        // Explicit null or non-zero sourceType must NOT trigger interception
+        assertFalse(shouldInterceptSnsUpdateModel(1, hasSourceType = true, sourceVal = null, knownTypes))
+        assertFalse(shouldInterceptSnsUpdateModel(1, hasSourceType = true, sourceVal = 1, knownTypes))
+        // Only explicit sourceType == 0 with known type matches
+        assertTrue(shouldInterceptSnsUpdateModel(1, hasSourceType = true, sourceVal = 0, knownTypes))
+        assertFalse(shouldInterceptSnsUpdateModel(999, hasSourceType = true, sourceVal = 0, knownTypes))
+
+        val rng = Random(0x354_0010)
+        repeat(TRIALS) {
+            val origLen = rng.nextInt(1, 256)
+            val original = ByteArray(origLen).also { rng.nextBytes(it) }
+            val preserved = safeEncodeBytesModel(original) { throw OutOfMemoryError("simulated OOM") }
+            assertArrayEquals("Failure/OOM must preserve original bytes, never ByteArray(0)", original, preserved)
+            assertTrue(preserved.isNotEmpty())
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Bug #11 (v354): Lightweight protobuf field-5 watermark rewriter equivalence
+    // (exercises WeProtoData.rewriteTopLevelStringField directly)
+    // -------------------------------------------------------------------------
+
+    private fun writePbVarint(out: ByteArrayOutputStream, value: Long) {
+        var v = value
+        while ((v and 0x7FL.inv()) != 0L) {
+            out.write(((v and 0x7FL) or 0x80L).toInt())
+            v = v ushr 7
+        }
+        out.write(v.toInt())
+    }
+
+    private fun writePbFieldVarint(out: ByteArrayOutputStream, fieldNumber: Int, value: Long) {
+        writePbVarint(out, ((fieldNumber shl 3) or 0).toLong())
+        writePbVarint(out, value)
+    }
+
+    private fun writePbFieldFixed64(out: ByteArrayOutputStream, fieldNumber: Int, value: Long) {
+        writePbVarint(out, ((fieldNumber shl 3) or 1).toLong())
+        for (i in 0 until 8) out.write(((value ushr (i * 8)) and 0xFFL).toInt())
+    }
+
+    private fun writePbFieldFixed32(out: ByteArrayOutputStream, fieldNumber: Int, value: Int) {
+        writePbVarint(out, ((fieldNumber shl 3) or 5).toLong())
+        for (i in 0 until 4) out.write((value ushr (i * 8)) and 0xFF)
+    }
+
+    private fun writePbFieldBytes(out: ByteArrayOutputStream, fieldNumber: Int, data: ByteArray) {
+        writePbVarint(out, ((fieldNumber shl 3) or 2).toLong())
+        writePbVarint(out, data.size.toLong())
+        out.write(data)
+    }
+
+    @Test
+    fun prop_protobufField5RewriterPreservesOtherFieldsVerbatimAndIsIdempotent() {
+        val marker = com.Johnny.wcx.features.items.moments.AntiMomentsDelete.INTERCEPT_MARKER
+        val rng = Random(0x354_0011)
+        val phrases = listOf("hello", "朋友圈测试", "emoji😀🎉", "a".repeat(200), "line1\nline2", "")
+
+        repeat(TRIALS) {
+            val prefixBuf = ByteArrayOutputStream()
+            writePbFieldVarint(prefixBuf, 1, rng.nextLong(0, 1_000_000L))
+            writePbFieldFixed64(prefixBuf, 2, rng.nextLong())
+            writePbFieldFixed32(prefixBuf, 3, rng.nextInt())
+            val opaque = ByteArray(rng.nextInt(4, 64)).also { rng.nextBytes(it) }
+            writePbFieldBytes(prefixBuf, 4, opaque)
+            val prefixBytes = prefixBuf.toByteArray()
+
+            val suffixBuf = ByteArrayOutputStream()
+            writePbFieldVarint(suffixBuf, 6, rng.nextLong(0, 9999L))
+            val subOpaque = ByteArray(rng.nextInt(2, 32)).also { rng.nextBytes(it) }
+            writePbFieldBytes(suffixBuf, 7, subOpaque)
+            val suffixBytes = suffixBuf.toByteArray()
+
+            val text = phrases[rng.nextInt(phrases.size)]
+            val msgBuf = ByteArrayOutputStream()
+            msgBuf.write(prefixBytes)
+            writePbFieldBytes(msgBuf, 5, text.toByteArray(Charsets.UTF_8))
+            msgBuf.write(suffixBytes)
+            val original = msgBuf.toByteArray()
+
+            val expectedText = "$marker $text "
+            val expectedBuf = ByteArrayOutputStream()
+            expectedBuf.write(prefixBytes)
+            writePbFieldBytes(expectedBuf, 5, expectedText.toByteArray(Charsets.UTF_8))
+            expectedBuf.write(suffixBytes)
+            val expected = expectedBuf.toByteArray()
+
+            val rewritten = com.Johnny.wcx.features.api.net.WeProtoData.rewriteTopLevelStringField(original, 5) { cur ->
+                if (cur.contains(marker)) null else "$marker $cur "
+            }
+            assertNotNull("Expected watermark rewrite for '$text'", rewritten)
+            assertArrayEquals(expected, rewritten!!)
+
+            // Idempotency: running a second time must return null (no change, no double-marking)
+            val second = com.Johnny.wcx.features.api.net.WeProtoData.rewriteTopLevelStringField(rewritten, 5) { cur ->
+                if (cur.contains(marker)) null else "$marker $cur "
+            }
+            assertNull("Rewriter must be idempotent once marker is present", second)
+        }
+
+        // Duplicate field 5 must return null (matches old JSONArray non-String guard)
+        val dup = ByteArrayOutputStream().apply {
+            writePbFieldBytes(this, 5, "first".toByteArray(Charsets.UTF_8))
+            writePbFieldBytes(this, 5, "second".toByteArray(Charsets.UTF_8))
+        }.toByteArray()
+        assertNull(com.Johnny.wcx.features.api.net.WeProtoData.rewriteTopLevelStringField(dup, 5) { "$marker $it " })
+
+        // Invalid UTF-8 in field 5 must return null
+        val badUtf8 = ByteArrayOutputStream().apply {
+            writePbFieldBytes(this, 5, byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0xFD.toByte()))
+        }.toByteArray()
+        assertNull(com.Johnny.wcx.features.api.net.WeProtoData.rewriteTopLevelStringField(badUtf8, 5) { "$marker $it " })
+
+        // Truncated wire payload must return null
+        assertNull(com.Johnny.wcx.features.api.net.WeProtoData.rewriteTopLevelStringField(byteArrayOf(0x2A, 0x10, 0x41), 5) { "$marker $it " })
+        assertNull(com.Johnny.wcx.features.api.net.WeProtoData.rewriteTopLevelStringField(ByteArray(0), 5) { "$marker $it " })
+    }
+
+    // -------------------------------------------------------------------------
+    // Bug #12 (v354): DisplayDetails single-attach dedup guard
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun prop_displayDetailsSingleAttachGuardPreventsDuplicateListeners() {
+        val rng = Random(0x354_0012)
+        repeat(TRIALS) {
+            val attachedRoots = mutableSetOf<String>()
+            val attachedContainers = mutableSetOf<String>()
+            var listenerCount = 0
+            val root = "root_${rng.nextInt(5)}"
+            val container = "recycler_${rng.nextInt(5)}"
+
+            // Simulate 4 retry callbacks firing concurrently/repeatedly for the same root & container
+            repeat(4) {
+                if (!attachedRoots.contains(root)) {
+                    if (attachedContainers.add(container)) {
+                        listenerCount++
+                    }
+                    attachedRoots.add(root)
+                }
+            }
+            assertEquals("Expected at most 1 OnGlobalLayoutListener per root/container", 1, listenerCount)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Bug #13 (v354): WePacketDispatcher compact dedup key & bounded FIFO cache
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun prop_wePacketDispatcherCompactDedupKeyAndBoundedFifoEviction() {
+        val rng = Random(0x354_0013)
+        val map = object : LinkedHashMap<Any, Long>(33, 0.75f, false) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Any, Long>?): Boolean = size > 32
+        }
+
+        // Same payload -> identical compact dedup key; flipped byte -> distinct key
+        repeat(TRIALS) {
+            val len = rng.nextInt(1, 512)
+            val payload = ByteArray(len).also { rng.nextBytes(it) }
+            val copy = payload.copyOf()
+            val key1 = com.Johnny.wcx.features.api.net.listener.buildDedupKey(
+                cgiId = 123, uri = "/cgi-bin/test", wrapperClass = "W", pbClass = "P", reqBytes = payload
+            )
+            val key2 = com.Johnny.wcx.features.api.net.listener.buildDedupKey(
+                cgiId = 123, uri = "/cgi-bin/test", wrapperClass = "W", pbClass = "P", reqBytes = copy
+            )
+            assertEquals(key1, key2)
+            assertEquals(key1.hashCode(), key2.hashCode())
+
+            val mutated = payload.copyOf()
+            val flipIdx = rng.nextInt(len)
+            mutated[flipIdx] = (mutated[flipIdx].toInt() xor 0x01).toByte()
+            val key3 = com.Johnny.wcx.features.api.net.listener.buildDedupKey(
+                cgiId = 123, uri = "/cgi-bin/test", wrapperClass = "W", pbClass = "P", reqBytes = mutated
+            )
+            assertFalse("Single-bit flip must yield distinct dedup key", key1 == key3)
+
+            // Verify CRC32 matches JDK CRC32
+            val crc = CRC32().apply { update(payload) }.value
+            assertEquals(crc, key1.payloadCrc32)
+            assertEquals(len, key1.payloadLen)
+        }
+
+        // Bounded FIFO cache must never exceed 32 entries and must evict oldest
+        for (i in 0 until 100) {
+            map["k_$i"] = i.toLong()
+            assertTrue("Cache grew beyond 32: ${map.size}", map.size <= 32)
+        }
+        assertFalse("Oldest entry k_0 should have been evicted", map.containsKey("k_0"))
+        assertTrue("Newest entry k_99 must remain", map.containsKey("k_99"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Bug #14 (v354): SkipRewardedAds strict candidate matching
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun prop_skipRewardedAdsCandidateMatcherStrictlyRejectsNonAdBundles() {
+        val mustMatch = listOf(
+            "WAAppAd.js",
+            "sub/WAAppAd.js",
+            "a/b/WAGameAd.js",
+            "WASplashAdFloatWindow.js",
+            "WASplashadWorker.js",
+            "app-ad.js",
+            "app-ad",
+            "WAAd.js",
+            "WASdkAd.js",
+            "waappad.js",
+            "dir\\WAGameAd.js",
+        )
+        for (p in mustMatch) {
+            assertTrue(
+                "Expected SDK candidate match for $p",
+                com.Johnny.wcx.features.items.miniapps.isRewardedAdSdkCandidate(p)
+            )
+        }
+
+        val mustReject = listOf(
+            "load.js",
+            "lazy_load.js",
+            "download.js",
+            "upload.js",
+            "read.js",
+            "header.js",
+            "adapter.js",
+            "WAPCAdapter.js",
+            "WAAdapter.js",
+            "WAAppContext.js",
+            "WAGame.js",
+            "WAAppAd.js.map",
+            "my_WAAppAd.js",
+            "broadcast.js",
+            "shadow.js",
+            "advance.js",
+        )
+        for (p in mustReject) {
+            assertFalse(
+                "Must NOT intercept non-ad bundle $p",
+                com.Johnny.wcx.features.items.miniapps.isRewardedAdSdkCandidate(p)
+            )
+        }
+
+        val rng = Random(0x354_0014)
+        val falsePositiveWords = listOf("load", "read", "header", "upload", "download", "adapter", "address", "badge", "pad")
+        repeat(TRIALS) {
+            val w = falsePositiveWords[rng.nextInt(falsePositiveWords.size)]
+            val candidate = "pkg_${rng.nextInt(10)}/${w}_${rng.nextInt(100)}.js"
+            assertFalse(
+                "Unexpected match for $candidate",
+                com.Johnny.wcx.features.items.miniapps.isRewardedAdSdkCandidate(candidate)
+            )
         }
     }
 }

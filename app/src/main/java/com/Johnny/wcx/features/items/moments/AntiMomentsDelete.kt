@@ -58,35 +58,47 @@ object AntiMomentsDelete : SwitchFeature(),
         }
     }
 
-    private fun handleSnsRecord(values: ContentValues) {
-        val typeVal = values.get("type") as? Int
-        // sourceType 缺失时按 0（服务端下发/他人内容）处理：
-        // 之前要求它必须存在，微信只回写部分列时整类删除就被漏掉了。
-        val sourceVal = values.get("sourceType") as? Int ?: 0
-        WeLogger.d(TAG, "update SnsInfo: type=$typeVal sourceType=$sourceVal keys=${values.keySet()}")
+    internal fun shouldInterceptSnsUpdate(
+        typeVal: Int?,
+        hasSourceType: Boolean,
+        sourceVal: Int?,
+    ): Boolean {
+        if (typeVal == null || !hasSourceType || sourceVal != 0) return false
+        return MomentsContentType.allTypeIds.contains(typeVal)
+    }
 
-        if (typeVal == null) return
-        if (!MomentsContentType.allTypeIds.contains(typeVal)) {
-            WeLogger.i(TAG, "未处理 type=$typeVal（不在已知内容类型表，sourceType=$sourceVal）")
+    private fun handleSnsRecord(values: ContentValues) {
+        // 仅在显式更新 sourceType 列时才检查删除标记；
+        // 缺失 sourceType 属于常规局部更新（已读/点赞/元数据等），绝不能当作 0 触发全量 protobuf 解析。
+        if (!values.containsKey("sourceType")) return
+        val sourceVal = values.get("sourceType") as? Int ?: return
+        if (sourceVal != 0) return
+        val typeVal = values.get("type") as? Int ?: return
+        if (!shouldInterceptSnsUpdate(typeVal, hasSourceType = true, sourceVal = sourceVal)) {
+            WeLogger.d(TAG, "未处理 type=$typeVal（不在已知内容类型表，sourceType=$sourceVal）")
             return
         }
-        if (sourceVal != 0) return
 
         val kindName = MomentsContentType.fromId(typeVal)?.displayName ?: "Unknown[$typeVal]"
+        WeLogger.d(TAG, "update SnsInfo: type=$typeVal sourceType=$sourceVal keys=${values.keySet()}")
 
         // 移除来源
         values.remove("sourceType")
 
-        // 注入水印
+        // 仅通过轻量级 wire-format 扫描器改写顶层字段 5，避免 JSONObject 转换、全量递归解析与 OOM。
         val contentBytes = values.getAsByteArray("content")
-        if (contentBytes != null) {
+        if (contentBytes != null && contentBytes.isNotEmpty()) {
             try {
-                val proto = WeProtoData.fromMessageBytes(contentBytes)
-                if (appendWatermark(proto, 5)) {
-                    values.put("content", proto.toMessageBytes())
+                val updated = WeProtoData.rewriteTopLevelStringField(contentBytes, 5) { currentVal ->
+                    if (currentVal.contains(INTERCEPT_MARKER)) null
+                    else "$INTERCEPT_MARKER $currentVal "
+                }
+                if (updated != null && updated.isNotEmpty()) {
+                    values.put("content", updated)
                     WeLogger.i(TAG, "intercepted: [$kindName], marker injected")
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // 包括 OutOfMemoryError 在内的任意异常均保持原 content 字节不变，绝不写入空数组。
                 WeLogger.e(TAG, "failed to handle moments protobuf", e)
             }
         }
@@ -157,28 +169,5 @@ object AntiMomentsDelete : SwitchFeature(),
         deleteLoggedAt[key] = now
         if (deleteLoggedAt.size > 200) deleteLoggedAt.clear()
         WeLogger.i(TAG, message)
-    }
-
-    private fun appendWatermark(proto: WeProtoData, fieldNumber: Int): Boolean {
-        try {
-            val json = proto.toJsonObject()
-            val key = fieldNumber.toString()
-
-            if (!json.has(key)) return false
-
-            val currentVal = json.get(key)
-
-            if (currentVal is String) {
-                if (currentVal.contains(INTERCEPT_MARKER)) {
-                    return false
-                }
-                val newVal = "$INTERCEPT_MARKER $currentVal "
-                proto.setLenUtf8(fieldNumber, 0, newVal)
-                return true
-            }
-        } catch (e: Exception) {
-            WeLogger.e(TAG, "注入标记失败", e)
-        }
-        return false
     }
 }

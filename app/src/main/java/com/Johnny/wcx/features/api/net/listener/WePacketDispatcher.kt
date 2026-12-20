@@ -15,11 +15,69 @@ import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.reflection.ClassLoaders
 import java.lang.reflect.Proxy
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.CRC32
+
+internal data class RequestDedupKey(
+    val cgiId: Int,
+    val uri: String,
+    val wrapperClass: String,
+    val pbClass: String,
+    val payloadLen: Int,
+    val payloadCrc32: Long,
+    val payloadEdgeHash: Int,
+)
+
+internal fun buildDedupKey(
+    cgiId: Int,
+    uri: String,
+    wrapperClass: String,
+    pbClass: String,
+    reqBytes: ByteArray,
+): RequestDedupKey {
+    val crc = CRC32()
+    crc.update(reqBytes)
+    val len = reqBytes.size
+    var edgeHash = len
+    if (len > 0) {
+        edgeHash = 31 * edgeHash + reqBytes[0].toInt()
+        edgeHash = 31 * edgeHash + reqBytes[len - 1].toInt()
+        if (len > 2) edgeHash = 31 * edgeHash + reqBytes[len ushr 1].toInt()
+    }
+    return RequestDedupKey(
+        cgiId = cgiId,
+        uri = uri,
+        wrapperClass = wrapperClass,
+        pbClass = pbClass,
+        payloadLen = len,
+        payloadCrc32 = crc.value,
+        payloadEdgeHash = edgeHash,
+    )
+}
 
 @Feature(name = "数据包拦截与篡改服务", categories = ["API"], description = "响应数据包拦截与篡改")
 object WePacketDispatcher : ApiFeature(), IResolveDex {
 
     private const val TAG = "WePacketDispatcher"
+    private const val DEDUP_WINDOW_MS = 500L
+    private const val MAX_RECENT_REQUESTS = 32
+
+    private val recentRequests = object : LinkedHashMap<RequestDedupKey, Long>(MAX_RECENT_REQUESTS + 1, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<RequestDedupKey, Long>?): Boolean =
+            size > MAX_RECENT_REQUESTS
+    }
+
+    private fun shouldSkipDuplicate(key: RequestDedupKey, currentTime: Long): Boolean {
+        synchronized(recentRequests) {
+            val lastTime = recentRequests[key]
+            if (lastTime != null && currentTime - lastTime < DEDUP_WINDOW_MS) {
+                return true
+            }
+            // Refresh insertion order so FIFO/eviction always removes the oldest entry.
+            recentRequests.remove(key)
+            recentRequests[key] = currentTime
+            return false
+        }
+    }
 
     private val classOnGYNetEnd by dexClass {
         searchPackages("com.tencent.mm.network")
@@ -34,9 +92,6 @@ object WePacketDispatcher : ApiFeature(), IResolveDex {
         }
     }
 
-    private val recentRequests = ConcurrentHashMap<String, Long>()
-
-    /** 已提示过「不可序列化」的请求类型，避免同一条 cgi 反复刷日志。 */
     private val warnedNotSerializable = ConcurrentHashMap.newKeySet<String>()
 
     /**
@@ -77,6 +132,9 @@ object WePacketDispatcher : ApiFeature(), IResolveDex {
                 val callbackInterface = classOnGYNetEnd.clazz
 
                 netSceneBaseClass.reflekt().firstMethod { name = "dispatch" }.hookBefore {
+                    // 无激活监听器且未开 verboseLog 时立即短路：零反射、零 Proxy 分配、零字节序列化。
+                    if (!WePacketManager.hasActiveInterceptors) return@hookBefore
+
                     val v0Var = args[1] ?: return@hookBefore
                     val originalCallback = args[2] ?: return@hookBefore
 
@@ -103,28 +161,19 @@ object WePacketDispatcher : ApiFeature(), IResolveDex {
                             return@hookBefore
                         }
 
-                        // 构造唯一标识符
-                        val key =
-                            "$cgiId|$uri|${reqWrapper.javaClass.name}|${reqPbObj.javaClass.name}|${reqBytes.contentToString()}"
+                        // 构造紧凑去重键（长度 + CRC32 + 首中尾采样），避免 reqBytes.contentToString() 大对象分配。
+                        val key = buildDedupKey(
+                            cgiId = cgiId,
+                            uri = uri,
+                            wrapperClass = reqWrapper.javaClass.name,
+                            pbClass = reqPbObj.javaClass.name,
+                            reqBytes = reqBytes,
+                        )
 
-                        // 检查是否在缓存中且时间间隔小于500毫秒
-                        val currentTime = System.currentTimeMillis()
-                        val lastTime = recentRequests[key]
-                        if (lastTime != null && currentTime - lastTime < 500) {
-                            // 直接返回，不执行任何请求处理
+                        // 检查是否在 500ms 窗口内重复
+                        if (shouldSkipDuplicate(key, System.currentTimeMillis())) {
                             WeLogger.d(TAG, "request skipped (duplicate): $uri")
                             return@hookBefore
-                        }
-
-                        // 更新缓存
-                        recentRequests[key] = currentTime
-                        // 限制缓存大小为10条
-                        if (recentRequests.size > 10) {
-                            // 移除最旧的条目
-                            val oldestEntry = recentRequests.entries.firstOrNull()
-                            oldestEntry?.let {
-                                recentRequests.remove(it.key)
-                            }
                         }
 
                         WePacketManager.handleRequestTamper(uri, cgiId, reqBytes)?.let { tampered ->
@@ -151,7 +200,7 @@ object WePacketDispatcher : ApiFeature(), IResolveDex {
                             "toString" -> return@newProxyInstance originalCallback.toString()
                             "equals" -> return@newProxyInstance originalCallback == args?.get(0)
                             "onGYNetEnd" -> {
-                                runCatching {
+                                if (WePacketManager.hasActiveInterceptors) runCatching {
                                     val respV0 = args!![4] ?: v0Var
                                     val respV0Ref = respV0.reflekt()
 

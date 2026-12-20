@@ -13,8 +13,8 @@ import com.Johnny.wcx.utils.TargetProcesses
 import com.Johnny.wcx.utils.WeLogger
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 跳过小程序激励广告。
@@ -45,6 +45,23 @@ import java.util.concurrent.atomic.AtomicLong
  *   - .mb=new / .mbId -> MB 通道实例字段存在性。
  * 任一核心结构缺失时明确打 WeLogger.w 报告, 不注入半成品补丁。
  */
+/** 广告 SDK 文件 (commlib SDK 子包), 精确文件名命中才尝试打补丁。 */
+private val REWARDED_AD_SDK_CANDIDATES_LOWER = setOf(
+    "WAAppAd.js",
+    "WAGameAd.js",
+    "WASplashAdFloatWindow.js",
+    "WASplashadWorker.js",
+    "app-ad.js",
+    "app-ad",
+    "WAAd.js",
+    "WASdkAd.js",
+).map { it.lowercase(Locale.ROOT) }.toSet()
+
+internal fun isRewardedAdSdkCandidate(path: String): Boolean {
+    val name = path.substringAfterLast('/').substringAfterLast('\\')
+    return name.lowercase(Locale.ROOT) in REWARDED_AD_SDK_CANDIDATES_LOWER
+}
+
 @Feature(
     name = "跳过激励广告",
     categories = ["小程序"],
@@ -53,26 +70,23 @@ import java.util.concurrent.atomic.AtomicLong
 object SkipRewardedAds : SwitchFeature(), IResolveDex {
 
     private const val TAG = "SkipRewardedAds"
-    private const val SESSION_WINDOW_MS = 30_000L
     private const val SKIP_DELAY_MS = 200
     private const val DUMP_SDK_FILES = false
-
-    private val AD_EVENT_MARKERS = listOf("ad", "video", "reward", "close", "ended", "endpage")
-
-    /** 广告 SDK 文件 (commlib SDK 子包), 命中即尝试打补丁。 */
-    private val SDK_CANDIDATES = listOf(
-        "WAAppAd.js",
-        "WAGameAd.js",
-        "WASplashAdFloatWindow.js",
-        "WASplashadWorker.js",
-        "app-ad.js",
-        "app-ad",
-        "WAAd.js",
-        "WASdkAd.js",
-    )
+    private const val MAX_UNSUPPORTED_CACHE = 64
 
     /** 混淆标识符 (webpack 局部变量/函数名, 可能含 $)。 */
     private const val ID = "[A-Za-z_$][A-Za-z0-9_$]*"
+    private const val PATCH_SENTINEL = "__wekitPlayable"
+    private const val FIRST_FRAME_LITERAL = "PLAYABLE_FIRST_FRAME_READY"
+
+    private val FIRST_FRAME_REGEX = Regex("""($ID)="$FIRST_FRAME_LITERAL"""")
+    private val REWARD_SETTER_REGEX = Regex("""($ID)=function\(e,t=!1\)\{var a=$ID\(this\)""")
+    private val CLOSE_FLOW_REGEX = Regex("""($ID)=async function\(e=0\)\{if\($ID\.call\(this\)\)throw""")
+    private val REQ_HELPER_REGEX = Regex(
+        """await ($ID)\(\{apiName:"webapi_getadvert",reqData:\{action:"weapp_comm",""" +
+            """request_data:JSON\.stringify\(\{rpc_method:"VerifyAdRewardEligibility""""
+    )
+    private val MB_NEW_REGEX = Regex("""\.mb=new $ID\(""")
 
     // 广告数据请求日志: 打印 webapi_getadvert 的请求内容 (主进程)。
     // 能看到奖励广告数据放行、发奖关键请求 VerifyAdRewardEligibility。
@@ -121,8 +135,8 @@ object SkipRewardedAds : SwitchFeature(), IResolveDex {
     /** 已 dump 过的 SDK 文件名 (每个进程一次)。 */
     private val dumpedNames = ConcurrentHashMap.newKeySet<String>()
 
-    /** 命中广告相关事件后, 接下来 30 秒内的所有 bridge 事件都会被打日志。 */
-    private val adEventSessionUntil = AtomicLong(0)
+    /** 已确认不支持的 (path|length) 键，避免对同一份 1.5MB SDK 反复跑全量正则并刷警告。 */
+    private val unsupportedBundles = ConcurrentHashMap.newKeySet<String>()
 
     override val shouldLoadInCurrentProcess
         get() = TargetProcesses.isInMain || TargetProcesses.currentType == TargetProcesses.PROC_APPBRAND
@@ -156,7 +170,7 @@ object SkipRewardedAds : SwitchFeature(), IResolveDex {
             }
 
         // 3) 真正的补丁点: e3.h 里的 script 就是即将被编译执行的 SDK 文本。
-        methodInjectLibScript.hookBefore {
+        if (!methodInjectLibScript.isPlaceholder) methodInjectLibScript.hookBefore {
             val path = args.getOrNull(2) as? String ?: return@hookBefore
             if (!isSdkCandidate(path)) return@hookBefore
             val script = args.getOrNull(6) as? String ?: return@hookBefore
@@ -172,21 +186,13 @@ object SkipRewardedAds : SwitchFeature(), IResolveDex {
             }
         }
 
-        // 4) bridge 事件日志: mbAd_* 全家 + 广告会话窗口, 观察完整 MB 流程。
+        // 4) bridge 事件日志: 仅记录 mbAd_* 前缀事件（避免宽泛子串匹配拖慢全部 bridge 调用）。
         val bindingClass = "com.tencent.mm.appbrand.commonjni.AppBrandJsBridgeBinding".toClass()
         bindingClass.reflekt().firstMethod { name = "subscribeHandler" }.hookBefore {
             val type = args.getOrNull(0) as? String ?: return@hookBefore
+            if (!type.startsWith("mbAd_")) return@hookBefore
             val data = (args.getOrNull(1) as? String).orEmpty()
-            val now = System.currentTimeMillis()
-            val looksAd = type.startsWith("mbAd_") ||
-                AD_EVENT_MARKERS.any { type.contains(it, ignoreCase = true) }
-            if (looksAd) {
-                adEventSessionUntil.set(now + SESSION_WINDOW_MS)
-                // 只记录广告相关事件，且只进 logcat。
-                // 旧实现会在「广告会话窗口（30s）」内把所有 bridge 事件都写盘，其中加速度传感器
-                // onAccelerometerChange 每秒数十条，日志被瞬间灌满且持续占用 IO（卡顿来源）。
-                WeLogger.d(TAG, "bridge event type=$type data=${data.take(200)}")
-            }
+            WeLogger.d(TAG, "bridge event type=$type data=${data.take(200)}")
         }
     }
 
@@ -202,10 +208,7 @@ object SkipRewardedAds : SwitchFeature(), IResolveDex {
         }.onFailure { WeLogger.e(TAG, "dump SDK path=$path failed", it) }
     }
 
-    private fun isSdkCandidate(path: String): Boolean {
-        val name = path.substringAfterLast('/')
-        return name in SDK_CANDIDATES || name.contains("ad", ignoreCase = true)
-    }
+    private fun isSdkCandidate(path: String): Boolean = isRewardedAdSdkCandidate(path)
 
     /**
      * 动态补丁: 只用稳定字符串/结构定位, 不写死混淆符号名。
@@ -219,11 +222,17 @@ object SkipRewardedAds : SwitchFeature(), IResolveDex {
      * 任一核心结构提取失败 -> WeLogger.w 明确报告, 返回原文不注入。
      */
     private fun patchMbSdk(path: String, content: String): String {
-        val ox = Regex("""($ID)="PLAYABLE_FIRST_FRAME_READY"""")
-            .find(content)?.groupValues?.get(1)
-        if (ox == null) {
-            return unsupported(path, content, "PLAYABLE_FIRST_FRAME_READY 常量")
+        if (content.contains(PATCH_SENTINEL)) return content
+
+        val bundleKey = "$path|${content.length}"
+        if (unsupportedBundles.contains(bundleKey)) return content
+
+        if (!content.contains(FIRST_FRAME_LITERAL)) {
+            return unsupported(path, content, "$FIRST_FRAME_LITERAL 常量")
         }
+
+        val ox = FIRST_FRAME_REGEX.find(content)?.groupValues?.get(1)
+            ?: return unsupported(path, content, "$FIRST_FRAME_LITERAL 常量")
 
         val reward = findRewardSetter(content) ?: return unsupported(path, content, "置奖励函数 (function(e,t=!1)+isRewarded=!0+countDown)")
 
@@ -250,41 +259,39 @@ object SkipRewardedAds : SwitchFeature(), IResolveDex {
     }
 
     private fun unsupported(path: String, content: String, missing: String): String {
-        WeLogger.w(TAG, "skip patch NOT applied path=$path missing=$missing (SDK 结构可能已改版)")
+        if (unsupportedBundles.size >= MAX_UNSUPPORTED_CACHE) unsupportedBundles.clear()
+        if (unsupportedBundles.add("$path|${content.length}")) {
+            WeLogger.w(TAG, "skip patch NOT applied path=$path missing=$missing (SDK 结构可能已改版)")
+        }
         return content
     }
 
     /** 置奖励函数: 倒计时结束显示函数, 特征签名 + 体内置 isRewarded + 操作 countDown UI。 */
     private fun findRewardSetter(content: String): String? {
-        val re = Regex("""($ID)=function\(e,t=!1\)\{var a=$ID\(this\)""")
-        return re.findAll(content).firstOrNull { m ->
-            val frag = content.substring(m.range.last, minOf(m.range.last + 400, content.length))
+        return REWARD_SETTER_REGEX.findAll(content).firstOrNull { m ->
+            val start = m.range.last + 1
+            val frag = content.substring(start, minOf(start + 400, content.length))
             frag.contains("isRewarded=!0") && frag.contains("countDown")
         }?.groupValues?.get(1)
     }
 
     /** 关闭链路函数: RewardedVideoAd 全量关闭, 特征 async 签名 + 体内 lastAdIsEnded。 */
     private fun findCloseFlow(content: String): String? {
-        val re = Regex("""($ID)=async function\(e=0\)\{if\($ID\.call\(this\)\)throw""")
-        return re.findAll(content).firstOrNull { m ->
-            val frag = content.substring(m.range.last, minOf(m.range.last + 6000, content.length))
+        return CLOSE_FLOW_REGEX.findAll(content).firstOrNull { m ->
+            val start = m.range.last + 1
+            val frag = content.substring(start, minOf(start + 6000, content.length))
             frag.contains("lastAdIsEnded")
         }?.groupValues?.get(1)
     }
 
     /** 发请求助手 (marker 用): VerifyAdRewardEligibility 请求上下文里的调用名。 */
     private fun findRequestHelper(content: String): String? {
-        val re = Regex(
-            """await ($ID)\(\{apiName:"webapi_getadvert",reqData:\{action:"weapp_comm",""" +
-                """request_data:JSON\.stringify\(\{rpc_method:"VerifyAdRewardEligibility""""
-        )
-        return re.find(content)?.groupValues?.get(1)
+        return REQ_HELPER_REGEX.find(content)?.groupValues?.get(1)
     }
 
     /** MB 通道实例字段存在性校验 (t.mb / q.mbId), 属性名若改版会在这里暴露。 */
     private fun hasMbChannel(content: String): Boolean {
-        return Regex("""\.mb=new $ID\(""").containsMatchIn(content) &&
-            Regex("""\.mbId""").containsMatchIn(content)
+        return MB_NEW_REGEX.containsMatchIn(content) && content.contains(".mbId")
     }
 
     private fun buildSkip(reward: String, close: String, req: String?): String {
