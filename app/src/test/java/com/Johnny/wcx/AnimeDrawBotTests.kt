@@ -4,9 +4,11 @@ import com.Johnny.wcx.features.items.chat.ANIME_DRAW_DEDUP_MAX_SIZE
 import com.Johnny.wcx.features.items.chat.AnimeDrawDedupCache
 import com.Johnny.wcx.features.items.chat.buildAnimeDrawRequestJson
 import com.Johnny.wcx.features.items.chat.classifyAnimeDrawError
+import com.Johnny.wcx.features.items.chat.classifyAnimeDrawErrorEn
 import com.Johnny.wcx.features.items.chat.evaluateAnimeDrawTrigger
 import com.Johnny.wcx.features.items.chat.extractAnimeDrawPort
 import com.Johnny.wcx.features.items.chat.formatAnimeDrawHealthSummary
+import com.Johnny.wcx.features.items.chat.formatAnimeDrawStatusMessage
 import com.Johnny.wcx.features.items.chat.isAnimeDrawCooldownActive
 import com.Johnny.wcx.features.items.chat.normalizeAnimeDrawBaseUrl
 import com.Johnny.wcx.features.items.chat.parseAnimeDrawCommand
