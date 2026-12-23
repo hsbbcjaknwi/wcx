@@ -198,6 +198,9 @@ internal fun parseAnimeDrawCommand(
     val body = afterPrefix.trim { isAnimeDrawCommandWhitespace(it) }
     if (body.isEmpty()) return null
 
+    // Reject bare aspect shortcut with no prompt (e.g. "/画 横" or "/画 竖   ")
+    if (body.length == 1 && (body[0] == '横' || body[0] == '竖' || body[0] == '方')) return null
+
     // Optional aspect shortcut token right after prefix: 横 / 竖 / 方 + whitespace
     if (body.length >= 2 && isAnimeDrawCommandWhitespace(body[1])) {
         val shortcut = when (body[0]) {
