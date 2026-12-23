@@ -58,6 +58,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -398,6 +399,72 @@ internal fun classifyAnimeDrawError(
     }
 }
 
+internal fun formatAnimeDrawStatusMessage(
+    stage: String,
+    width: Int? = null,
+    height: Int? = null,
+    steps: Int? = null,
+    queuePos: Int = 0,
+    elapsedS: String? = null,
+    errorReason: String? = null,
+): String = when (stage) {
+    "queued" -> "Queued (#${queuePos.coerceAtLeast(1)}). Waiting for current job..."
+    "starting_comfy" -> "Starting ComfyUI..."
+    "generating" -> {
+        val w = width ?: 0
+        val h = height ?: 0
+        val s = steps ?: 0
+        when {
+            w > 0 && h > 0 && s > 0 -> "Generating (${w}x${h}, ${s} steps)..."
+            w > 0 && h > 0 -> "Generating (${w}x${h})..."
+            s > 0 -> "Generating (${s} steps)..."
+            else -> "Generating..."
+        }
+    }
+    "done" -> {
+        val cleanElapsed = elapsedS?.trim().orEmpty()
+        if (cleanElapsed.isNotEmpty()) "Done! (${cleanElapsed}s)" else "Done!"
+    }
+    "failed" -> "Failed: ${errorReason?.trim()?.ifEmpty { "unknown error" }?.take(120) ?: "unknown error"}"
+    else -> "Working..."
+}
+
+internal fun classifyAnimeDrawErrorEn(
+    statusCode: Int?,
+    errorBody: String?,
+    throwable: Throwable?,
+    port: Int = ANIME_DRAW_DEFAULT_PORT,
+): String {
+    if (throwable != null) {
+        val msg = throwable.message.orEmpty()
+        if (msg.contains("CLEARTEXT", ignoreCase = true)) {
+            return "CLEARTEXT HTTP blocked by Android network policy"
+        }
+        return when (throwable) {
+            is SocketTimeoutException -> "request timed out (check PC port $port)"
+            is ConnectException, is NoRouteToHostException, is UnknownHostException ->
+                "cannot reach PC bridge (port $port)"
+            else -> throwable.javaClass.simpleName + if (msg.isNotBlank()) ": ${msg.take(60)}" else ""
+        }
+    }
+    val parsedDetail = errorBody?.takeIf { it.isNotBlank() }?.let { raw ->
+        runCatching {
+            val err = ANIME_DRAW_JSON.decodeFromString(AnimeDrawErrorResponse.serializer(), raw)
+            listOf(err.error, err.detail).filter { it.isNotBlank() }.joinToString(": ")
+        }.getOrNull()
+    }.orEmpty().take(80)
+    return when (statusCode) {
+        401 -> "invalid X-Bot-Token (401)"
+        413 -> "prompt too large (413)"
+        429 -> "queue full (429), try again later"
+        503 -> "ComfyUI unavailable (503)"
+        504 -> "generation timed out (504)"
+        400 -> if (parsedDetail.isNotBlank()) "bad request (400): $parsedDetail" else "bad request (400)"
+        null -> "unknown error"
+        else -> if (parsedDetail.isNotBlank()) "HTTP $statusCode: $parsedDetail" else "HTTP $statusCode"
+    }
+}
+
 // =============================================================================
 // Feature Implementation
 // =============================================================================
@@ -439,7 +506,7 @@ object AnimeDrawBot : ClickableFeature(), WeDatabaseListenerApi.IInsertListener 
 
     private var toastOnSelfTrigger by prefOption("anime_draw_toast_self", true)
     private var replyOnError by prefOption("anime_draw_reply_error", true)
-    private var replyOnStart by prefOption("anime_draw_reply_start", false)
+    private var replyOnStart by prefOption("anime_draw_reply_status", true)
 
     // ==================== 运行时状态 ====================
     private val dedupCache = AnimeDrawDedupCache(ANIME_DRAW_DEDUP_MAX_SIZE)
@@ -592,9 +659,6 @@ object AnimeDrawBot : ClickableFeature(), WeDatabaseListenerApi.IInsertListener 
         }
 
         scope.launch {
-            if (sendStartHint) {
-                sendSafeReply(talker, "正在绘制，请稍候…", prefix)
-            }
             executeDrawAndSend(
                 talker = talker,
                 isSelfTrigger = decision.isSelfTrigger,
@@ -607,6 +671,7 @@ object AnimeDrawBot : ClickableFeature(), WeDatabaseListenerApi.IInsertListener 
                 format = finalFormat,
                 timeoutS = finalTimeoutS,
                 prefix = prefix,
+                sendStatusHints = sendStartHint,
                 sendErrorHint = sendErrorHint,
                 sendSelfToast = sendSelfToast,
             )
@@ -620,7 +685,7 @@ object AnimeDrawBot : ClickableFeature(), WeDatabaseListenerApi.IInsertListener 
         else -> null to null
     }
 
-    private fun executeDrawAndSend(
+    private suspend fun executeDrawAndSend(
         talker: String,
         isSelfTrigger: Boolean,
         normalizedUrl: String,
@@ -632,12 +697,86 @@ object AnimeDrawBot : ClickableFeature(), WeDatabaseListenerApi.IInsertListener 
         format: String,
         timeoutS: Int,
         prefix: String,
+        sendStatusHints: Boolean,
         sendErrorHint: Boolean,
         sendSelfToast: Boolean,
     ) {
         val port = extractAnimeDrawPort(normalizedUrl)
         val startMs = System.currentTimeMillis()
+        val cleanToken = token.trim()
+        var statusWatcher: kotlinx.coroutines.Job? = null
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
         try {
+            // Fast pre-flight health check (~12ms on hotspot) for accurate English status updates
+            var effectiveW = width
+            var effectiveH = height
+            var effectiveSteps = steps
+            if (sendStatusHints) {
+                val health = fetchHealthSnapshot(normalizedUrl, cleanToken)
+                if (health != null) {
+                    if (effectiveW == null && health.default_width > 0) effectiveW = health.default_width
+                    if (effectiveH == null && health.default_height > 0) effectiveH = health.default_height
+                    if (effectiveSteps == null && health.default_steps > 0) effectiveSteps = health.default_steps
+                    val initialQueue = health.queue_size
+                    when {
+                        !health.comfy_online -> {
+                            sendSafeReply(talker, formatAnimeDrawStatusMessage("starting_comfy"), prefix)
+                            statusWatcher = ioScope?.launch {
+                                watchForGenerationStart(
+                                    normalizedUrl = normalizedUrl,
+                                    cleanToken = cleanToken,
+                                    initialQueue = initialQueue,
+                                    talker = talker,
+                                    prefix = prefix,
+                                    width = effectiveW,
+                                    height = effectiveH,
+                                    steps = effectiveSteps,
+                                    finished = finished,
+                                )
+                            }
+                        }
+                        health.busy || initialQueue > 0 -> {
+                            sendSafeReply(
+                                talker,
+                                formatAnimeDrawStatusMessage("queued", queuePos = initialQueue + 1),
+                                prefix,
+                            )
+                            statusWatcher = ioScope?.launch {
+                                watchForGenerationStart(
+                                    normalizedUrl = normalizedUrl,
+                                    cleanToken = cleanToken,
+                                    initialQueue = initialQueue,
+                                    talker = talker,
+                                    prefix = prefix,
+                                    width = effectiveW,
+                                    height = effectiveH,
+                                    steps = effectiveSteps,
+                                    finished = finished,
+                                )
+                            }
+                        }
+                        else -> {
+                            sendSafeReply(
+                                talker,
+                                formatAnimeDrawStatusMessage(
+                                    "generating",
+                                    width = effectiveW,
+                                    height = effectiveH,
+                                    steps = effectiveSteps,
+                                ),
+                                prefix,
+                            )
+                        }
+                    }
+                } else {
+                    sendSafeReply(
+                        talker,
+                        formatAnimeDrawStatusMessage("generating", width = effectiveW, height = effectiveH, steps = effectiveSteps),
+                        prefix,
+                    )
+                }
+            }
+
             val bodyJson = buildAnimeDrawRequestJson(
                 prompt = prompt,
                 width = width,
@@ -649,18 +788,20 @@ object AnimeDrawBot : ClickableFeature(), WeDatabaseListenerApi.IInsertListener 
             val requestBuilder = Request.Builder()
                 .url("$normalizedUrl/api/bot/draw")
                 .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
-            val cleanToken = token.trim()
             if (cleanToken.isNotEmpty()) {
                 requestBuilder.header(HEADER_BOT_TOKEN, cleanToken)
             }
 
             val client = drawClient((timeoutS + 10).toLong())
             client.newCall(requestBuilder.build()).execute().use { response ->
+                finished.set(true)
+                statusWatcher?.cancel()
                 if (!response.isSuccessful) {
                     val errText = runCatching { response.body.string() }.getOrNull()
                     val reason = classifyAnimeDrawError(response.code, errText, null, port)
+                    val reasonEn = classifyAnimeDrawErrorEn(response.code, errText, null, port)
                     WeLogger.w(TAG, "draw http ${response.code} talker=$talker")
-                    notifyFailure(talker, isSelfTrigger, reason, prefix, sendErrorHint, sendSelfToast)
+                    notifyFailure(talker, isSelfTrigger, reason, reasonEn, prefix, sendErrorHint, sendSelfToast)
                     return
                 }
 
@@ -672,7 +813,8 @@ object AnimeDrawBot : ClickableFeature(), WeDatabaseListenerApi.IInsertListener 
                 val imgBytes = response.body.bytes()
                 if (imgBytes.isEmpty()) {
                     notifyFailure(
-                        talker, isSelfTrigger, "服务端返回了空图片数据。", prefix, sendErrorHint, sendSelfToast
+                        talker, isSelfTrigger, "服务端返回了空图片数据。", "empty image data from server",
+                        prefix, sendErrorHint, sendSelfToast,
                     )
                     return
                 }
@@ -698,9 +840,18 @@ object AnimeDrawBot : ClickableFeature(), WeDatabaseListenerApi.IInsertListener 
                         "elapsed=${elapsedHeader ?: "-"}s queue=${queueHeader ?: "-"}s " +
                         "seed=${seedHeader ?: "-"} total=${totalMs}ms"
                 )
-                if (!sent) {
+                if (sent) {
+                    if (sendStatusHints) {
+                        sendSafeReply(
+                            talker,
+                            formatAnimeDrawStatusMessage("done", elapsedS = elapsedHeader),
+                            prefix,
+                        )
+                    }
+                } else {
                     notifyFailure(
-                        talker, isSelfTrigger, "图片已生成，但调用微信发送失败。", prefix, sendErrorHint, sendSelfToast
+                        talker, isSelfTrigger, "图片已生成，但调用微信发送失败。", "image generated but WeChat sendImage failed",
+                        prefix, sendErrorHint, sendSelfToast,
                     )
                 }
 
@@ -708,9 +859,56 @@ object AnimeDrawBot : ClickableFeature(), WeDatabaseListenerApi.IInsertListener 
                 ioScope?.launch { pruneCacheDir(cacheDir) }
             }
         } catch (t: Throwable) {
+            finished.set(true)
+            statusWatcher?.cancel()
             val reason = classifyAnimeDrawError(null, null, t, port)
+            val reasonEn = classifyAnimeDrawErrorEn(null, null, t, port)
             WeLogger.e(TAG, "draw failed talker=$talker: ${t.javaClass.simpleName}")
-            notifyFailure(talker, isSelfTrigger, reason, prefix, sendErrorHint, sendSelfToast)
+            notifyFailure(talker, isSelfTrigger, reason, reasonEn, prefix, sendErrorHint, sendSelfToast)
+        } finally {
+            finished.set(true)
+            statusWatcher?.cancel()
+        }
+    }
+
+    private fun fetchHealthSnapshot(normalizedUrl: String, cleanToken: String): AnimeDrawHealthResponse? {
+        return runCatching {
+            val rb = Request.Builder().url("$normalizedUrl/api/bot/health").get()
+            if (cleanToken.isNotEmpty()) rb.header(HEADER_BOT_TOKEN, cleanToken)
+            healthClient.newCall(rb.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body.string()
+                ANIME_DRAW_JSON.decodeFromString(AnimeDrawHealthResponse.serializer(), body)
+            }
+        }.getOrNull()
+    }
+
+    private suspend fun watchForGenerationStart(
+        normalizedUrl: String,
+        cleanToken: String,
+        initialQueue: Int,
+        talker: String,
+        prefix: String,
+        width: Int?,
+        height: Int?,
+        steps: Int?,
+        finished: java.util.concurrent.atomic.AtomicBoolean,
+    ) {
+        var polls = 0
+        while (polls < 60 && !finished.get()) {
+            delay(1500L)
+            if (finished.get()) return
+            polls++
+            val snap = fetchHealthSnapshot(normalizedUrl, cleanToken) ?: continue
+            if (finished.get()) return
+            if (snap.comfy_online && (snap.queue_size == 0 || snap.queue_size < initialQueue)) {
+                sendSafeReply(
+                    talker,
+                    formatAnimeDrawStatusMessage("generating", width = width, height = height, steps = steps),
+                    prefix,
+                )
+                return
+            }
         }
     }
 
@@ -718,6 +916,7 @@ object AnimeDrawBot : ClickableFeature(), WeDatabaseListenerApi.IInsertListener 
         talker: String,
         isSelfTrigger: Boolean,
         reason: String,
+        reasonEn: String,
         prefix: String,
         sendErrorHint: Boolean,
         sendSelfToast: Boolean,
@@ -726,7 +925,7 @@ object AnimeDrawBot : ClickableFeature(), WeDatabaseListenerApi.IInsertListener 
             showToast("生图失败：$reason")
         }
         if (sendErrorHint) {
-            sendSafeReply(talker, "生图失败：$reason", prefix)
+            sendSafeReply(talker, formatAnimeDrawStatusMessage("failed", errorReason = reasonEn), prefix)
         }
     }
 
@@ -1144,8 +1343,8 @@ object AnimeDrawBot : ClickableFeature(), WeDatabaseListenerApi.IInsertListener 
 
                         ListItem(
                             modifier = Modifier.clickable { localReplyStart = !localReplyStart },
-                            headlineContent = { Text("开始绘制时回复「正在绘制」") },
-                            supportingContent = { Text("默认关闭以保持聊天整洁") },
+                            headlineContent = { Text("实时发送英文状态（Queued / Generating / Done!）") },
+                            supportingContent = { Text("收到即提示队列/启动状态，开始生成发送 Generating，完成后发送 Done!") },
                             trailingContent = { Switch(checked = localReplyStart, onCheckedChange = null) }
                         )
                     }

@@ -373,4 +373,30 @@ class AnimeDrawBotTests {
         assertTrue(classifyAnimeDrawError(null, null, ConnectException("refused"), 8200).contains("8200"))
         assertTrue(classifyAnimeDrawError(429, """{"ok":false,"error":"queue_full"}""", null).contains("429"))
     }
+
+    @Test
+    fun statusMessages_englishFormattingAndErrors() {
+        assertEquals(
+            "Queued (#2). Waiting for current job...",
+            formatAnimeDrawStatusMessage("queued", queuePos = 2),
+        )
+        assertEquals("Starting ComfyUI...", formatAnimeDrawStatusMessage("starting_comfy"))
+        assertEquals(
+            "Generating (896x1152, 8 steps)...",
+            formatAnimeDrawStatusMessage("generating", width = 896, height = 1152, steps = 8),
+        )
+        assertEquals("Generating...", formatAnimeDrawStatusMessage("generating"))
+        assertEquals("Done! (12.4s)", formatAnimeDrawStatusMessage("done", elapsedS = "12.4"))
+        assertEquals("Done!", formatAnimeDrawStatusMessage("done"))
+        assertEquals(
+            "Failed: queue full (429)",
+            formatAnimeDrawStatusMessage("failed", errorReason = "queue full (429)"),
+        )
+        assertTrue(classifyAnimeDrawErrorEn(401, null, null).contains("401"))
+        assertTrue(classifyAnimeDrawErrorEn(429, null, null).contains("queue full"))
+        assertTrue(classifyAnimeDrawErrorEn(null, null, SocketTimeoutException("timeout"), 8200).contains("8200"))
+        assertTrue(
+            classifyAnimeDrawErrorEn(null, null, IOException("CLEARTEXT not permitted")).contains("CLEARTEXT")
+        )
+    }
 }
